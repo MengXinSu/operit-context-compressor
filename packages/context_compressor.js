@@ -15,13 +15,13 @@
         {
             "name": "compress_context",
             "description": {
-                "zh": "写入一份新的压缩修订：把第 1 层到 through_floor 层的对话替换为摘要。必须提供总览和覆盖每一层的楼层笔记。",
-                "en": "Write a new compression revision: replace floors 1..through_floor with a summary. Requires an overview and per-floor notes covering every floor."
+                "zh": "写入一份新的压缩修订：把第 1 层到 through_floor 层的对话替换为摘要。必须提供总览和覆盖每一层的楼层笔记。只作用于当前会话。",
+                "en": "Write a new compression revision: replace floors 1..through_floor with a summary. Requires an overview and per-floor notes covering every floor. Only affects the current chat."
             },
             "parameters": [
                 {
                     "name": "through_floor",
-                    "description": {"zh": "压缩到第几层（含）", "en": "Compress through this floor (inclusive)"},
+                    "description": {"zh": "压缩到第几层（含），必须小于当前总楼层数", "en": "Compress through this floor (inclusive); must be less than the current floor count"},
                     "type": "integer",
                     "required": true
                 },
@@ -39,20 +39,14 @@
                     },
                     "type": "array",
                     "required": true
-                },
-                {
-                    "name": "chat_id",
-                    "description": {"zh": "目标会话 ID，省略时用当前会话", "en": "Target chat id; defaults to the current chat"},
-                    "type": "string",
-                    "required": false
                 }
             ]
         },
         {
             "name": "undo_compression",
             "description": {
-                "zh": "撤销最近的压缩修订（默认 1 步），弹出末尾的修订。",
-                "en": "Undo the most recent compression revisions (default 1 step) by popping them from the end."
+                "zh": "撤销最近的压缩修订（默认 1 步），弹出末尾的修订。只作用于当前会话。",
+                "en": "Undo the most recent compression revisions (default 1 step) by popping them from the end. Only affects the current chat."
             },
             "parameters": [
                 {
@@ -60,20 +54,14 @@
                     "description": {"zh": "撤销步数，默认 1", "en": "Number of steps to undo, default 1"},
                     "type": "integer",
                     "required": false
-                },
-                {
-                    "name": "chat_id",
-                    "description": {"zh": "目标会话 ID，省略时用当前会话", "en": "Target chat id; defaults to the current chat"},
-                    "type": "string",
-                    "required": false
                 }
             ]
         },
         {
             "name": "extract_floors",
             "description": {
-                "zh": "从数据库按楼层号提取完整原文（用户消息 + 助手文本 + 工具调用与结果），不截断，用于恢复被压缩掉的内容。",
-                "en": "Extract full original text of floors by number from the database (user message + assistant text + tool calls and results), untruncated, to recover compressed content."
+                "zh": "从数据库按楼层号提取完整原文（用户消息 + 助手文本 + 工具调用与结果），不截断，用于恢复被压缩掉的内容。结果会进入模型上下文；其中的密钥、令牌等凭据会被替换为 [REDACTED]。只作用于当前会话。",
+                "en": "Extract full original text of floors by number from the database (user message + assistant text + tool calls and results), untruncated, to recover compressed content. The result enters the model context; credentials such as keys and tokens are replaced with [REDACTED]. Only affects the current chat."
             },
             "parameters": [
                 {
@@ -87,12 +75,6 @@
                     "description": {"zh": "结束楼层（含）", "en": "End floor (inclusive)"},
                     "type": "integer",
                     "required": true
-                },
-                {
-                    "name": "chat_id",
-                    "description": {"zh": "目标会话 ID，省略时用当前会话", "en": "Target chat id; defaults to the current chat"},
-                    "type": "string",
-                    "required": false
                 }
             ]
         },
@@ -102,14 +84,7 @@
                 "zh": "查看当前会话的压缩状态：修订列表、生效修订、数据库中的总楼层数。",
                 "en": "Show compression status for the chat: revision list, effective revision, total floors in the database."
             },
-            "parameters": [
-                {
-                    "name": "chat_id",
-                    "description": {"zh": "目标会话 ID，省略时用当前会话", "en": "Target chat id; defaults to the current chat"},
-                    "type": "string",
-                    "required": false
-                }
-            ]
+            "parameters": []
         }
     ]
 }
@@ -141,9 +116,8 @@ function finish(promise) {
   });
 }
 
-function resolveChatId(params) {
-  const p = params || {};
-  if (p.chat_id) return String(p.chat_id);
+/** 只使用宿主提供的当前会话，不接受调用方指定其他会话 */
+function currentChatId() {
   try {
     const id = typeof getChatId === "function" ? getChatId() : "";
     if (id) return String(id);
@@ -157,11 +131,74 @@ function toInt(value) {
   return Number.isFinite(n) ? n : NaN;
 }
 
+/** 遮蔽常见凭据形态，避免把密钥回传给模型 */
+function redactSecrets(text) {
+  let s = String(text == null ? "" : text);
+  s = s.replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "sk-[REDACTED]");
+  s = s.replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, "$1[REDACTED]");
+  s = s.replace(/((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\s*["']?\s*[:=]\s*["']?(?:Bearer\s+)?)([^\s"',;]{6,})/gi, "$1[REDACTED]");
+  return s;
+}
+
+/* ---------- 取数 ---------- */
+
+function senderIsUser(sender) {
+  const s = String(sender == null ? "" : sender).toLowerCase();
+  if (!s) return false;
+  if (s === "user" || s === "human" || s === "me") return true;
+  if (s.indexOf("user") >= 0 && s.indexOf("assistant") < 0) return true;
+  return false;
+}
+
+/**
+ * 拉取会话全部消息。
+ * 返回 { messages, complete, note }：分页中途失败或达到上限时 complete=false，
+ * 调用方必须把结果标记为不完整，不能当全量。
+ */
+async function fetchAllMessages(chatId) {
+  const PAGE = 100;
+  const MAX_PAGES = 50;
+  const all = [];
+  let complete = true;
+  let note = "";
+
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const start = page * PAGE;
+    const end = start + PAGE - 1;
+    let res;
+    try {
+      res = await Tools.Chat.getMessagesRange(chatId, { order: "asc", start: start, end: end });
+    } catch (e) {
+      if (page === 0) {
+        const r2 = await Tools.Chat.getMessages(chatId, { order: "asc" });
+        const msgs = Array.isArray(r2 && r2.messages) ? r2.messages : [];
+        return {
+          messages: msgs,
+          complete: false,
+          note: "分页读取失败，已回退到 getMessages（可能不是全量）: " + errText(e)
+        };
+      }
+      complete = false;
+      note = "第 " + (page + 1) + " 页读取失败，结果不完整: " + errText(e);
+      break;
+    }
+    const msgs = res && Array.isArray(res.messages) ? res.messages : [];
+    if (!msgs.length) break;
+    for (let i = 0; i < msgs.length; i++) all.push(msgs[i]);
+    if (msgs.length < PAGE) break;
+    if (page === MAX_PAGES - 1) {
+      complete = false;
+      note = "已达到 " + MAX_PAGES + " 页上限（" + (MAX_PAGES * PAGE) + " 条），后面可能还有消息";
+    }
+  }
+  return { messages: all, complete: complete, note: note };
+}
+
 /* ---------- 1. compress_context ---------- */
 
 async function doCompress(p) {
-  const chatId = resolveChatId(p);
-  if (!chatId) return fail("无法确定会话 id，请传 chat_id");
+  const chatId = currentChatId();
+  if (!chatId) return fail("无法确定当前会话 id");
 
   const through = toInt(p.through_floor);
   if (!Number.isFinite(through) || through < 1) {
@@ -181,33 +218,53 @@ async function doCompress(p) {
   const ordered = [];
   for (let f = 1; f <= through; f++) ordered.push(byFloor[f]);
 
-  const st = await state.readState();
-  if (!st.chats[chatId]) st.chats[chatId] = { revisions: [] };
-  const revs = st.chats[chatId].revisions;
-  let maxRev = 0;
-  for (let i = 0; i < revs.length; i++) {
-    if (revs[i] && revs[i].rev > maxRev) maxRev = revs[i].rev;
+  // 对照数据库里的实际楼层数：最后一层是当前轮，不允许一起压掉
+  let totalFloors = null;
+  try {
+    const fetched = await fetchAllMessages(chatId);
+    if (fetched.complete) {
+      let n = 0;
+      for (let i = 0; i < fetched.messages.length; i++) {
+        if (senderIsUser(fetched.messages[i] && fetched.messages[i].sender)) n += 1;
+      }
+      totalFloors = n;
+    }
+  } catch (_) {}
+  if (totalFloors != null && through >= totalFloors) {
+    return fail("through_floor 必须小于当前总楼层数（共 " + totalFloors + " 层，最后一层是当前轮，不能压缩）");
   }
 
-  const rev = {
-    rev: maxRev + 1,
-    createdAt: Date.now(),
-    throughFloor: through,
-    overview: overview,
-    floorNotes: ordered,
-    rendered: ""
-  };
-  rev.rendered = state.renderSummary(rev);
-  revs.push(rev);
-  await state.writeState(st);
+  const result = await state.withStateLock(async function () {
+    const st = await state.readState();
+    if (!st.chats[chatId]) st.chats[chatId] = { revisions: [] };
+    const revs = st.chats[chatId].revisions;
+    let maxRev = 0;
+    for (let i = 0; i < revs.length; i++) {
+      if (revs[i] && revs[i].rev > maxRev) maxRev = revs[i].rev;
+    }
 
-  return {
-    success: true,
-    rev: rev.rev,
-    through_floor: through,
-    message: "已写入压缩 rev " + rev.rev + "：第 1–" + through + " 层将在下一轮发送前替换为摘要。",
-    rendered: rev.rendered
-  };
+    const rev = {
+      rev: maxRev + 1,
+      createdAt: Date.now(),
+      throughFloor: through,
+      overview: overview,
+      floorNotes: ordered,
+      rendered: ""
+    };
+    rev.rendered = state.renderSummary(rev);
+    revs.push(rev);
+    await state.writeState(st);
+
+    return {
+      success: true,
+      rev: rev.rev,
+      through_floor: through,
+      total_floors: totalFloors,
+      message: "已写入压缩 rev " + rev.rev + "：第 1–" + through + " 层将在下一轮发送前替换为摘要。",
+      rendered: rev.rendered
+    };
+  });
+  return result;
 }
 
 function compress_context(params) {
@@ -217,35 +274,38 @@ function compress_context(params) {
 /* ---------- 2. undo_compression ---------- */
 
 async function doUndo(p) {
-  const chatId = resolveChatId(p);
-  if (!chatId) return fail("无法确定会话 id，请传 chat_id");
+  const chatId = currentChatId();
+  if (!chatId) return fail("无法确定当前会话 id");
 
   let steps = p.steps == null ? 1 : toInt(p.steps);
   if (!Number.isFinite(steps) || steps < 1) steps = 1;
 
-  const st = await state.readState();
-  const chat = st.chats[chatId];
-  if (!chat || !Array.isArray(chat.revisions) || !chat.revisions.length) {
-    return { success: true, removed: 0, remaining: 0, message: "当前会话没有压缩记录，无需撤销。" };
-  }
+  const result = await state.withStateLock(async function () {
+    const st = await state.readState();
+    const chat = st.chats[chatId];
+    if (!chat || !Array.isArray(chat.revisions) || !chat.revisions.length) {
+      return { success: true, removed: 0, remaining: 0, message: "当前会话没有压缩记录，无需撤销。" };
+    }
 
-  const before = chat.revisions.length;
-  const removed = Math.min(steps, before);
-  chat.revisions.splice(before - removed, removed);
-  await state.writeState(st);
+    const before = chat.revisions.length;
+    const removed = Math.min(steps, before);
+    chat.revisions.splice(before - removed, removed);
+    await state.writeState(st);
 
-  const remaining = chat.revisions.length;
-  const active = remaining ? chat.revisions[remaining - 1] : null;
-  return {
-    success: true,
-    removed: removed,
-    remaining: remaining,
-    active_rev: active ? active.rev : null,
-    active_through_floor: active ? active.throughFloor : 0,
-    message: removed < steps
-      ? "只有 " + before + " 条记录，已全部撤销（" + removed + " 条）。"
-      : "已撤销 " + removed + " 条。"
-  };
+    const remaining = chat.revisions.length;
+    const active = remaining ? chat.revisions[remaining - 1] : null;
+    return {
+      success: true,
+      removed: removed,
+      remaining: remaining,
+      active_rev: active ? active.rev : null,
+      active_through_floor: active ? active.throughFloor : 0,
+      message: removed < steps
+        ? "只有 " + before + " 条记录，已全部撤销（" + removed + " 条）。"
+        : "已撤销 " + removed + " 条。"
+    };
+  });
+  return result;
 }
 
 function undo_compression(params) {
@@ -253,38 +313,6 @@ function undo_compression(params) {
 }
 
 /* ---------- 3. extract_floors ---------- */
-
-function senderIsUser(sender) {
-  const s = String(sender == null ? "" : sender).toLowerCase();
-  if (!s) return false;
-  if (s === "user" || s === "human" || s === "me") return true;
-  if (s.indexOf("user") >= 0 && s.indexOf("assistant") < 0) return true;
-  return false;
-}
-
-async function fetchAllMessages(chatId) {
-  const PAGE = 100;
-  const all = [];
-  for (let page = 0; page < 50; page++) {
-    const start = page * PAGE;
-    const end = start + PAGE - 1;
-    let res;
-    try {
-      res = await Tools.Chat.getMessagesRange(chatId, { order: "asc", start: start, end: end });
-    } catch (e) {
-      if (page === 0) {
-        const r2 = await Tools.Chat.getMessages(chatId, { order: "asc" });
-        return Array.isArray(r2 && r2.messages) ? r2.messages : [];
-      }
-      break;
-    }
-    const msgs = res && Array.isArray(res.messages) ? res.messages : [];
-    if (!msgs.length) break;
-    for (let i = 0; i < msgs.length; i++) all.push(msgs[i]);
-    if (msgs.length < PAGE) break;
-  }
-  return all;
-}
 
 function renderMessage(m) {
   const parts = [];
@@ -312,13 +340,12 @@ function renderMessage(m) {
     }
     joined = parts.join("\n");
   }
+  // 正文若没被 parts 覆盖，一律补上（不按长度比较，避免正文较短时被漏掉）
   const base = m.content == null ? "" : String(m.content);
-  if (base && (!partList || !partList.length)) {
-    parts.push(base);
-  } else if (base && base.length > joined.length) {
+  if (base.trim() && joined.indexOf(base.trim()) < 0) {
     parts.push(base);
   }
-  return parts.join("\n");
+  return redactSecrets(parts.join("\n"));
 }
 
 function groupFloors(messages) {
@@ -337,8 +364,8 @@ function groupFloors(messages) {
 }
 
 async function doExtract(p) {
-  const chatId = resolveChatId(p);
-  if (!chatId) return fail("无法确定会话 id，请传 chat_id");
+  const chatId = currentChatId();
+  if (!chatId) return fail("无法确定当前会话 id");
 
   const from = toInt(p.from_floor);
   const to = toInt(p.to_floor);
@@ -346,17 +373,18 @@ async function doExtract(p) {
     return fail("需要 1 <= from_floor <= to_floor");
   }
 
-  let messages;
+  let fetched;
   try {
-    messages = await fetchAllMessages(chatId);
+    fetched = await fetchAllMessages(chatId);
   } catch (e) {
     return fail("读取会话消息失败: " + errText(e));
   }
+  const messages = fetched.messages;
 
   const floors = groupFloors(messages);
   const total = floors.length;
   if (total === 0) {
-    return { success: true, total_floors: 0, message: "该会话没有用户消息楼层。", content: "" };
+    return { success: true, total_floors: 0, complete: fetched.complete, message: "该会话没有用户消息楼层。", content: "" };
   }
 
   const hi = Math.min(to, total);
@@ -373,6 +401,7 @@ async function doExtract(p) {
 
   let content = blocks.join("\n\n");
   if (to > total) content += "\n\n（请求到第 " + to + " 层，实际只有 " + total + " 层）";
+  if (!fetched.complete) content += "\n\n（注意：消息未完整读取——" + fetched.note + "）";
 
   return {
     success: true,
@@ -381,6 +410,8 @@ async function doExtract(p) {
     from_floor: lo,
     to_floor: hi,
     message_count: messages.length,
+    complete: fetched.complete,
+    note: fetched.note,
     content: content
   };
 }
@@ -392,8 +423,8 @@ function extract_floors(params) {
 /* ---------- 4. compression_status ---------- */
 
 async function doStatus(p) {
-  const chatId = resolveChatId(p);
-  if (!chatId) return fail("无法确定会话 id，请传 chat_id");
+  const chatId = currentChatId();
+  if (!chatId) return fail("无法确定当前会话 id");
 
   const st = await state.readState();
   const chat = st.chats[chatId];
@@ -402,11 +433,14 @@ async function doStatus(p) {
 
   let totalFloors = null;
   let readError = null;
+  let complete = null;
   try {
-    const msgs = await fetchAllMessages(chatId);
+    const fetched = await fetchAllMessages(chatId);
+    complete = fetched.complete;
+    if (!fetched.complete) readError = fetched.note;
     let n = 0;
-    for (let i = 0; i < msgs.length; i++) {
-      if (senderIsUser(msgs[i] && msgs[i].sender)) n += 1;
+    for (let i = 0; i < fetched.messages.length; i++) {
+      if (senderIsUser(fetched.messages[i] && fetched.messages[i].sender)) n += 1;
     }
     totalFloors = n;
   } catch (e) {
@@ -420,7 +454,7 @@ async function doStatus(p) {
       rev: r.rev,
       through_floor: r.throughFloor,
       created_at: r.createdAt,
-      overview_preview: String(r.overview || "").slice(0, 80)
+      overview_preview: redactSecrets(String(r.overview || "").slice(0, 80))
     });
   }
 
@@ -430,6 +464,7 @@ async function doStatus(p) {
     active_rev: active ? active.rev : null,
     active_through_floor: active ? active.throughFloor : 0,
     total_floors: totalFloors,
+    complete: complete,
     read_error: readError,
     revisions: list,
     state_dir: state.getStateDir()
