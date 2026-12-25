@@ -228,8 +228,12 @@ async function fetchAllMessages(chatId) {
     }
     const msgs = res && Array.isArray(res.messages) ? res.messages : [];
     if (!msgs.length) break;
+    // 宿主会过滤掉 sender=summary 的消息（buildChatMessagesResult），
+    // 所以一页返回的条数可能小于请求的区间长度，不能拿「不满一页」当作读完了。
+    // 只要这一页还有数据就继续往后翻，直到空页。
+    const prev = all.length ? all[all.length - 1] : null;
+    if (prev && msgs.length === 1 && msgs[0].timestamp === prev.timestamp) break;
     for (let i = 0; i < msgs.length; i++) all.push(msgs[i]);
-    if (msgs.length < PAGE) break;
     if (page === MAX_PAGES - 1) {
       complete = false;
       note = "已达到 " + MAX_PAGES + " 页上限（" + (MAX_PAGES * PAGE) + " 条），后面可能还有消息";
@@ -283,19 +287,44 @@ function lastSummaryIndex(messages) {
 }
 
 /**
+ * 钩子记录的上下文锚点（context.json）：宿主 getMessagesRange 会把 sender=summary 的消息过滤掉，
+ * 工具侧看不到官方摘要，只能靠钩子看到的历史第 1 层锚点反查上下文起点。
+ */
+async function contextAnchorFor(chatId) {
+  try {
+    const ctx = await state.readContextState();
+    const c = ctx && ctx.chats && ctx.chats[chatId];
+    return c && c.anchorText ? String(c.anchorText) : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+/**
  * 量出上下文楼层：与宿主加载上下文的口径一致——最近一条官方摘要之后的消息，按 USER 轮从 1 数。
  * 没有官方摘要时就是全库楼层。
+ * 宿主 getMessagesRange 会过滤 sender=summary，所以工具侧通常看不到官方摘要，
+ * 这时用钩子记录的上下文锚点（ctxAnchor）在数据库楼层里反查第 1 层。
  * 返回 { total, before, anchorFloor, anchorText }
  *   total       上下文楼层数
  *   before      官方摘要之前的数据库楼层数（已不在上下文里）
  *   anchorFloor 上下文第 1 层在数据库里的楼层号（1 起）
  *   anchorText  上下文第 1 层首条用户消息的开头（用作修订锚点）
  */
-function measureContext(messages) {
+function measureContext(messages, ctxAnchor) {
   const all = groupFloors(messages, 0);
   const dbFloors = all.length;
   const idx = lastSummaryIndex(messages);
   if (idx < 0) {
+    const a = String(ctxAnchor == null ? "" : ctxAnchor).trim();
+    if (a) {
+      const f = findAnchorFloor(messages, a);
+      if (f > 0) {
+        const first = all[f - 1] && all[f - 1].messages && all[f - 1].messages[0];
+        const c = first && first.content != null ? String(first.content).trim() : "";
+        return { total: dbFloors - (f - 1), before: f - 1, anchorFloor: f, anchorText: c.slice(0, 60) };
+      }
+    }
     const first = all[0] && all[0].messages && all[0].messages[0];
     const c = first && first.content != null ? String(first.content).trim() : "";
     return { total: dbFloors, before: 0, anchorFloor: 1, anchorText: c.slice(0, 60) };
@@ -332,7 +361,7 @@ async function doCompress(p) {
     try {
       const fetched = await fetchAllMessages(chatId);
       fetchedNote = fetched.note || "";
-      const m = measureContext(fetched.messages);
+      const m = measureContext(fetched.messages, await contextAnchorFor(chatId));
       totalFloors = m.total;
       contextSource = m.before > 0 ? "context" : "db";
       const all = groupFloors(fetched.messages, 0);
@@ -400,7 +429,7 @@ async function doCompress(p) {
   try {
     const fetched = await fetchAllMessages(chatId);
     if (fetched.complete) {
-      const m = measureContext(fetched.messages);
+      const m = measureContext(fetched.messages, await contextAnchorFor(chatId));
       totalFloors = m.total;
       anchorText = m.anchorText;
       contextSource = m.before > 0 ? "context" : "db";
@@ -622,7 +651,7 @@ async function doExtract(p) {
     return fail("读取会话消息失败: " + errText(e));
   }
   const messages = fetched.messages;
-  const measured = measureContext(messages);
+  const measured = measureContext(messages, await contextAnchorFor(chatId));
   const allFloors = groupFloors(messages, 0);
   let floors;
   let skipped = 0;
@@ -775,7 +804,7 @@ async function doStatus(p) {
     const fetched = await fetchAllMessages(chatId);
     complete = fetched.complete;
     if (!fetched.complete) readError = fetched.note;
-    const m = measureContext(fetched.messages);
+    const m = measureContext(fetched.messages, await contextAnchorFor(chatId));
     totalFloors = m.total;
     beforeFloors = m.before;
     dbTotalFloors = groupFloors(fetched.messages, 0).length;

@@ -268,6 +268,25 @@ function notesCoverRange(rev) {
   return true;
 }
 
+/** 说明 applyCompression 为什么会放弃替换（给 debug.log 用，不参与逻辑） */
+function diagnoseSkip(history, rev) {
+  if (!rev) return "no-rev";
+  if (!notesCoverRange(rev)) return "notes-range";
+  const parsed = splitFloors(history);
+  if (parsed.offset >= rev.throughFloor) return "offset>=through(offset=" + parsed.offset + ")";
+  if (parsed.floors.length === 0) return "no-floors";
+  if (parsed.offset === 0 && rev.anchorText) {
+    const firstTurn = parsed.floors[0] && parsed.floors[0].turns && parsed.floors[0].turns[0];
+    const firstText = firstTurn && typeof firstTurn.content === "string" ? firstTurn.content.trim() : "";
+    if (firstText.indexOf(rev.anchorText) !== 0) {
+      return "anchor-mismatch ctx=\"" + firstText.slice(0, 30) + "\" rev=\"" + String(rev.anchorText).slice(0, 30) + "\"";
+    }
+  }
+  const limit = rev.throughFloor - parsed.offset;
+  if (limit >= parsed.floors.length) return "limit>=floors(" + limit + ">=" + parsed.floors.length + ")";
+  return "ok";
+}
+
 /**
  * 用最新 revision 重组 history。
  * 任何一项校验不通过（笔记范围不对、会覆盖最后一层、对应关系无法确认）都返回 null，
@@ -413,6 +432,7 @@ module.exports = {
   renderSummary: renderSummary,
   makeSummaryTurn: makeSummaryTurn,
   applyCompression: applyCompression,
+  diagnoseSkip: diagnoseSkip,
   resolveChatId: resolveChatId,
   normalizeFloorNotes: normalizeFloorNotes,
   errText: errText

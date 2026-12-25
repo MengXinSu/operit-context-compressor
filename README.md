@@ -3,7 +3,7 @@
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
 - 包 ID：`com.viya.context_compressor`
-- 版本：`0.2.4`，`api_version: 2.0.1`
+- 版本：`0.2.6`，`api_version: 2.0.1`
 - 入口：`main.js`（main 上下文，注册钩子）+ `packages/context_compressor.js`（sandbox 上下文，4 个工具）
 - 共享模块：`shared/state.js`、`shared/guide.js`（压缩规范）、`shared/retrieval.js`（保存/清理）
 
@@ -90,7 +90,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 
 - 位置：插件配置目录下的 `compression_state.json`（`getPluginConfigDir()` → `ToolPkg.getConfigDir()` 依次探测）。
 - 同目录 `context.json`：钩子记录的「本次发送上下文第 1 层用户消息开头」，每会话一条，只在变化时写；用来确认楼层编号起点没变。
-- 同目录 `debug.log`：钩子每次应用压缩或出错时追加一行，包含会话 ID、修订号、压缩到的楼层、轮次数变化或错误文本。**这是本地日志，只写不读**，不联网、不上传。
+- 同目录 `debug.log`：钩子每次应用压缩或出错时追加一行，包含会话 ID、修订号、压缩到的楼层、轮次数变化或错误文本；放弃替换时也写一行 `skip ... reason=...`（锚点不符、笔记范围不对等）。**这是本地日志，只写不读**，不联网、不上传。
 - 结构：
 
 ```json
@@ -136,7 +136,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.4.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.6.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`
@@ -159,6 +159,8 @@ node --check shared/retrieval.js
 
 ## 已验证（Operit2 真机）
 
+- v0.2.6：修分页——宿主过滤 summary 后一页可能不满 100 条，不能据此当作读完；改为一直翻到空页（原来会被提前截断，只看到前 100 条原始消息）。
+- v0.2.5：修复宿主 getMessagesRange 过滤 sender=summary 导致工具侧看不到官方摘要、上下文起点算错的问题（改用钩子记录的 context.json 锚点在数据库楼层里反查第 1 层）；钩子放弃替换时写 debug.log（skip reason=...）。
 - v0.2.4：新增插件 logo（resources/logo.svg，manifest.logo=package_logo）。
 - v0.2.3：压缩写入只写一次状态（先存楼层正文再一次性写入修订）；`.gitignore` 加 `HANDOFF.md`；`save=true` 描述与实现对齐。
 - v0.2.2（本地 node 单测）：压缩自动保存 `compressed-…txt`（只含被压缩楼层正文，不含当前轮）；15 天前的旧文件被懒清理删掉、当天的不删；status 带 `saved_text_path`；undo 删对应文件。

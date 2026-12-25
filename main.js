@@ -65,7 +65,12 @@ async function onPromptFinalize(event) {
     const rev = chat.revisions[chat.revisions.length - 1];
 
     const next = state.applyCompression(history, rev);
-    if (!next) return null;
+    if (!next) {
+      try {
+        await safeLog("skip chat=" + chatId + " rev=" + rev.rev + " through=" + rev.throughFloor + " reason=" + state.diagnoseSkip(history, rev));
+      } catch (_) {}
+      return null;
+    }
 
     await safeLog("applied chat=" + chatId + " rev=" + rev.rev + " through=" + rev.throughFloor + " turns " + history.length + " -> " + next.length);
     return { preparedHistory: next };
