@@ -3,7 +3,7 @@
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
 - 包 ID：`com.viya.context_compressor`
-- 版本：`0.1.0`，`api_version: 2.0.1`
+- 版本：`0.1.1`，`api_version: 2.0.1`
 - 入口：`main.js`（main 上下文，注册钩子）+ `packages/context_compressor.js`（sandbox 上下文，4 个工具）
 - 共享模块：`shared/state.js`（main 与 sandbox 共用）
 
@@ -15,22 +15,23 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 
 **非破坏性**：钩子只改本次发给模型的历史，不写回数据库。撤销 = 弹出末尾修订；想翻原文就调 `extract_floors`。
 
+**只作用于当前会话**：所有工具都通过宿主 `getChatId()` 取当前会话，不接受调用方传入其他会话 id。
+
 ## 工具
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `compress_context` | `through_floor:int` 必填、`overview:string` 必填、`floor_notes:array` 必填、`chat_id:string` 可选 | 写一份新修订。`floor_notes` 每项 `{floor, about, key}`，必须覆盖 1..through_floor 的每一层，缺层会报错并列出缺号。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数。 |
-| `undo_compression` | `steps:int` 可选（默认 1）、`chat_id:string` 可选 | 从末尾弹出 steps 条修订。steps 大于现有数量则全部弹出并在 message 里说明。返回剩余修订数、当前生效 rev 和压缩范围。 |
-| `extract_floors` | `from_floor:int` 必填、`to_floor:int` 必填、`chat_id:string` 可选 | 从数据库按楼层号提取完整原文：用户原文 + 后续 assistant 文本 + 工具调用名与参数 + 工具结果文本，不截断。返回 `content`，带每层楼层号标题。 |
-| `compression_status` | `chat_id:string` 可选 | 返回 revisions 列表（rev、through_floor、created_at、overview 前 80 字）、生效 rev、从数据库数出的总楼层数。 |
-
-`chat_id` 省略时用 `getChatId()`（当前会话）；都取不到就报错。
+| `compress_context` | `through_floor:int` 必填、`overview:string` 必填、`floor_notes:array` 必填 | 写一份新修订。`floor_notes` 每项 `{floor, about, key}`，必须覆盖 1..through_floor 的每一层，缺层会报错并列出缺号。`through_floor` 必须小于当前总楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数。 |
+| `undo_compression` | `steps:int` 可选（默认 1） | 从末尾弹出 steps 条修订。steps 大于现有数量则全部弹出并在 message 里说明。返回剩余修订数、当前生效 rev 和压缩范围。 |
+| `extract_floors` | `from_floor:int` 必填、`to_floor:int` 必填 | 从数据库按楼层号提取原文：用户原文 + 后续 assistant 文本 + 工具调用名与参数 + 工具结果文本，不截断。**结果会进入模型上下文**；其中的常见凭据形态（`sk-…`、`Bearer …`、`api_key: …` 等）会被替换为 `[REDACTED]`。返回 `complete` 与 `note` 标记是否完整读取。 |
+| `compression_status` | 无 | 返回 revisions 列表（rev、through_floor、created_at、overview 前 80 字）、生效 rev、从数据库数出的总楼层数，以及 `complete`/`read_error` 完整性标记。 |
 
 ### extract_floors 的取数与数楼层方式
 
-1. 用 `Tools.Chat.getMessagesRange(chatId, { order:"asc", start, end })` 按 100 条一块循环拉全量，最多 50 块；第一块失败时回退到 `Tools.Chat.getMessages(chatId, { order:"asc" })`。
+1. 用 `Tools.Chat.getMessagesRange(chatId, { order:"asc", start, end })` 按 100 条一块循环拉全量，最多 50 块（5000 条）。第一块失败时回退到 `Tools.Chat.getMessages(chatId, { order:"asc" })`，并标记 `complete:false`。中途任何一页失败、或达到 50 块上限，都返回 `complete:false` 并在 `note` 说明，不会把部分结果当全量。
 2. 数楼层：`sender` 小写后等于 `user` / `human` / `me`，或包含 `user` 且不含 `assistant`，视为用户消息；其余归到当前楼层。
-3. 工具调用/结果从 `message.parts` 里 `kind` 为 `tool_call` / `tool_result` 的 part 补充渲染；`thinking` 跳过。
+3. 渲染：工具调用/结果从 `message.parts` 里 `kind` 为 `tool_call` / `tool_result` 的 part 渲染；`thinking` 跳过；`message.content` 若未被 parts 覆盖则补上（按内容是否已包含判断，不按长度比较）。
+4. 渲染结果整体过一遍凭据遮蔽，再返回给模型。
 
 ## 钩子行为（main.js）
 
@@ -43,9 +44,13 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 3. chatId：`payload.chatId` → `payload.metadata.executionContext.chatId`；为空 `return null`。
 4. history：`preparedHistory || chatHistory`；为空 `return null`。
 5. 读该 chatId 的有效修订（revisions 末尾）；没有就 `return null`。
-6. 幂等：若 history 里已有带 `contextCompressor` 标记的 SUMMARY 轮，用它的 `throughFloor` 作为偏移重新映射楼层号；已覆盖到当前修订的 throughFloor 就直接 `return null`，不会重复压缩。
-7. 重组：保留全部 SYSTEM 轮和楼层 0 的前导轮；移除 floor ≤ throughFloor 的楼层；移除旧压缩摘要轮；在 SYSTEM（与前导轮）之后插入新的 SUMMARY 轮；其余楼层按原顺序保留。
-8. 返回 `{ preparedHistory: 新数组 }`。
+6. 校验并重组（`applyCompression`）：
+   - 只把带 `metadata.contextCompressor` 标记的轮次当作旧摘要，不按正文标题猜测；
+   - 校验 `floor_notes` 严格覆盖 1..throughFloor；
+   - 若修订的 throughFloor 已覆盖到 history 的最后一层（会吃掉当前待发送的用户轮），或楼层对应关系无法确认，直接 `return null`，保留原历史——**当前用户轮始终保留**；
+   - 否则移除 floor ≤ throughFloor 的楼层、移除旧压缩摘要轮，在 SYSTEM（与前导轮）之后插入新的 SUMMARY 轮，其余按原顺序保留；
+   - 已覆盖过（offset ≥ throughFloor）时直接 `return null`，不重复压缩。
+7. 返回 `{ preparedHistory: 新数组 }`。
 
 任何异常都被 catch，写 `debug.log` 后 `return null`，不阻断发送。
 
@@ -67,9 +72,10 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 （第 1–{N} 层原文已移出上下文；需要原文可调用 extract_floors 按楼层提取）
 ```
 
-## 状态文件
+## 状态文件与日志
 
-- 位置：插件配置目录下的 `compression_state.json`（`getPluginConfigDir()` → `ToolPkg.getConfigDir()` 依次探测）；同目录 `debug.log` 记录钩子应用与错误。
+- 位置：插件配置目录下的 `compression_state.json`（`getPluginConfigDir()` → `ToolPkg.getConfigDir()` 依次探测）。
+- 同目录 `debug.log`：钩子每次应用压缩或出错时追加一行，包含会话 ID、修订号、压缩到的楼层、轮次数变化或错误文本。**这是本地日志，只写不读**，不联网、不上传。
 - 结构：
 
 ```json
@@ -94,7 +100,12 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 
 有效状态 = `revisions` 最后一个元素；撤销 = 弹出末尾。
 
-写入是原子的：写 `.tmp` → 回读校验长度 → `Tools.Files.move` 覆盖。读取：文件不存在返回空状态；存在但读/解析失败重试一次，仍失败则抛错（不静默当空，钩子侧 catch 后不干预）。
+写入是原子的，且同一进程内串行化：
+
+- `withStateLock` 把「读-改-写」串成一个接一个执行，两次写入或撤销并行时不会互相覆盖；
+- 临时文件名带时间戳和序号（`.tmp.<ts>-<n>`），不会撞名；
+- 写临时文件 → 回读校验长度 → `Tools.Files.move` 覆盖。
+- 存在性检查是严格的：只有宿主明确返回 `exists=false` 才当文件不存在；检查失败或抛错时直接报错结束本次写入，**不会用空状态覆盖已有修订**。文件存在但读/解析失败同样抛错，不静默当空。
 
 ## 构建
 
@@ -102,7 +113,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.1.0.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.1.1.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`
@@ -123,12 +134,14 @@ node --check shared/state.js
 - 工具：`compress_context`（含缺层校验）、`undo_compression`、`extract_floors`、`compression_status` 全部通过。
 - 钩子：日志确认收到 `before_finalize_prompt` 与 `before_send_to_model` 两个 stage，只有后者被处理。
 - 端到端（一次性测试会话）：写入 rev 1 → 下一轮 `turns 3 -> 2`；再发一轮 `turns 5 -> 4`（摘要不叠加）；撤销后再发一轮无替换，原文恢复。
+- 真机自测（本会话）：压缩第 1–23 层生效（`turns 40 -> 3`）、`extract_floors` 召回第 1 层原文、`undo_compression` 撤销后原文恢复（日志不再出现 `applied`）。
 - 钩子只在用户发消息那一轮触发，工具结果续轮不触发。
 - 钩子替换只影响当次发送，数据库原文不变。
 - 状态文件写入插件配置目录。
 
 ## 已知限制
 
-- 楼层号基于 `preparedHistory` 里的 `kind === "USER"` 计数；若宿主裁剪或重排了历史，楼层号可能与数据库里的不一致。
+- 楼层号基于 `preparedHistory` 里的 `kind === "USER"` 计数；若宿主裁剪或重排了历史，楼层号可能与数据库里的不一致——对应关系无法确认时钩子保留原历史不替换。
 - 摘要轮只设了 `kind`、`content`、`metadata`，没有 `parts`。
 - 仅支持 `before_send_to_model` 这一个阶段。
+- 插件无法触发官方压缩，也无法写入官方 `sender=summary` 消息：压缩只在发送前生效，聊天界面不显示摘要卡片。
