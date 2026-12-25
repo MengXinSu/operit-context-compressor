@@ -15,13 +15,13 @@
         {
             "name": "compress_context",
             "description": {
-                "zh": "写入一份新的压缩修订：把第 1 层到 through_floor 层的对话替换为摘要。必须提供总览和覆盖每一层的楼层笔记。只作用于当前会话。",
-                "en": "Write a new compression revision: replace floors 1..through_floor with a summary. Requires an overview and per-floor notes covering every floor. Only affects the current chat."
+                "zh": "写入一份新的压缩修订：把第 1 层到 through_floor 层的对话替换为摘要。必须提供总览和覆盖每一层的楼层笔记。只作用于当前会话。楼层号按宿主上下文口径：最近一条官方摘要（sender=summary）之后的 USER 轮从 1 开始计数。",
+                "en": "Write a new compression revision: replace floors 1..through_floor with a summary. Requires an overview and per-floor notes covering every floor. Only affects the current chat. Floors are numbered from 1 starting after the latest official summary (sender=summary)."
             },
             "parameters": [
                 {
                     "name": "through_floor",
-                    "description": {"zh": "压缩到第几层（含），必须小于当前总楼层数", "en": "Compress through this floor (inclusive); must be less than the current floor count"},
+                    "description": {"zh": "压缩到第几层（含），按上下文口径编号，必须小于当前上下文的楼层数", "en": "Compress through this floor (inclusive), numbered in context scope; must be less than the current context floor count"},
                     "type": "integer",
                     "required": true
                 },
@@ -60,8 +60,8 @@
         {
             "name": "extract_floors",
             "description": {
-                "zh": "从数据库按楼层号提取完整原文（用户消息 + 助手文本 + 工具调用与结果），不截断，用于恢复被压缩掉的内容。结果会进入模型上下文；其中的密钥、令牌等凭据会被替换为 [REDACTED]。只作用于当前会话。",
-                "en": "Extract full original text of floors by number from the database (user message + assistant text + tool calls and results), untruncated, to recover compressed content. The result enters the model context; credentials such as keys and tokens are replaced with [REDACTED]. Only affects the current chat."
+                "zh": "从数据库按楼层号提取原文（用户消息 + 助手文本 + 工具调用与结果），不截断，用于恢复被压缩掉的内容。结果会进入模型上下文；其中的密钥、令牌等凭据会被替换为 [REDACTED]。只作用于当前会话。默认按上下文口径编号（官方摘要之后从 1 起）；scope=all 时按数据库全部楼层编号。",
+                "en": "Extract original text of floors by number from the database (user message + assistant text + tool calls and results), untruncated, to recover compressed content. The result enters the model context; credentials such as keys and tokens are replaced with [REDACTED]. Only affects the current chat. Numbered in context scope by default (from 1 after the latest official summary); scope=all numbers every floor in the database."
             },
             "parameters": [
                 {
@@ -75,14 +75,20 @@
                     "description": {"zh": "结束楼层（含）", "en": "End floor (inclusive)"},
                     "type": "integer",
                     "required": true
+                },
+                {
+                    "name": "scope",
+                    "description": {"zh": "楼层口径：context（默认，最近一条官方摘要之后，编号从 1 起）或 all（数据库全部楼层，含官方摘要之前已移出上下文的楼层）", "en": "Floor scope: context (default, after the latest official summary, numbered from 1) or all (every floor in the database, including floors before the official summary)"},
+                    "type": "string",
+                    "required": false
                 }
             ]
         },
         {
             "name": "compression_status",
             "description": {
-                "zh": "查看当前会话的压缩状态：修订列表、生效修订、数据库中的总楼层数。",
-                "en": "Show compression status for the chat: revision list, effective revision, total floors in the database."
+                "zh": "查看当前会话的压缩状态：修订列表、生效修订、上下文楼层数（官方摘要之后）、官方摘要时间戳、官方摘要之前的楼层数。",
+                "en": "Show compression status for the chat: revision list, effective revision, context floor count (after the official summary), official summary timestamp, floors before the official summary."
             },
             "parameters": []
         }
@@ -194,6 +200,76 @@ async function fetchAllMessages(chatId) {
   return { messages: all, complete: complete, note: note };
 }
 
+/**
+ * 按 USER 轮分楼层。startIndex 之前的消息不参与（官方摘要及其之前的楼层不在上下文里）。
+ */
+function groupFloors(messages, startIndex) {
+  const floors = [];
+  let current = null;
+  const start = typeof startIndex === "number" && startIndex > 0 ? startIndex : 0;
+  for (let i = start; i < messages.length; i++) {
+    const m = messages[i] || {};
+    if (senderIsUser(m.sender)) {
+      current = { floor: floors.length + 1, messages: [m] };
+      floors.push(current);
+    } else if (current) {
+      current.messages.push(m);
+    }
+  }
+  return floors;
+}
+
+/**
+ * 在数据库楼层里找到锚点楼层（1 起）：第 1 层用户消息以 anchorText 开头的那一层。
+ * 找不到返回 0。
+ */
+function findAnchorFloor(messages, anchorText) {
+  const a = String(anchorText == null ? "" : anchorText).trim();
+  if (!a) return 0;
+  const floors = groupFloors(messages, 0);
+  for (let i = 0; i < floors.length; i++) {
+    const first = floors[i].messages[0];
+    const c = first && first.content != null ? String(first.content).trim() : "";
+    if (c.indexOf(a) === 0) return i + 1;
+  }
+  return 0;
+}
+
+/** 官方摘要（sender=summary）：宿主上下文从这里开始 */
+function lastSummaryIndex(messages) {
+  let idx = -1;
+  for (let i = 0; i < messages.length; i++) {
+    if (String(messages[i] && messages[i].sender || "").toLowerCase() === "summary") idx = i;
+  }
+  return idx;
+}
+
+/**
+ * 量出上下文楼层：与宿主加载上下文的口径一致——最近一条官方摘要之后的消息，按 USER 轮从 1 数。
+ * 没有官方摘要时就是全库楼层。
+ * 返回 { total, before, anchorFloor, anchorText }
+ *   total       上下文楼层数
+ *   before      官方摘要之前的数据库楼层数（已不在上下文里）
+ *   anchorFloor 上下文第 1 层在数据库里的楼层号（1 起）
+ *   anchorText  上下文第 1 层首条用户消息的开头（用作修订锚点）
+ */
+function measureContext(messages) {
+  const all = groupFloors(messages, 0);
+  const dbFloors = all.length;
+  const idx = lastSummaryIndex(messages);
+  if (idx < 0) {
+    const first = all[0] && all[0].messages && all[0].messages[0];
+    const c = first && first.content != null ? String(first.content).trim() : "";
+    return { total: dbFloors, before: 0, anchorFloor: 1, anchorText: c.slice(0, 60) };
+  }
+  const after = messages.slice(idx + 1);
+  const floors = groupFloors(after, 0);
+  const before = dbFloors - floors.length;
+  const first = floors[0] && floors[0].messages && floors[0].messages[0];
+  const c = first && first.content != null ? String(first.content).trim() : "";
+  return { total: floors.length, before: before, anchorFloor: before + 1, anchorText: c.slice(0, 60) };
+}
+
 /* ---------- 1. compress_context ---------- */
 
 async function doCompress(p) {
@@ -218,20 +294,21 @@ async function doCompress(p) {
   const ordered = [];
   for (let f = 1; f <= through; f++) ordered.push(byFloor[f]);
 
-  // 对照数据库里的实际楼层数：最后一层是当前轮，不允许一起压掉
+  // 上下文楼层数（钩子记录的口径）：最后一层是当前轮，不允许一起压掉
   let totalFloors = null;
+  let anchorText = "";
+  let contextSource = "none";
   try {
     const fetched = await fetchAllMessages(chatId);
     if (fetched.complete) {
-      let n = 0;
-      for (let i = 0; i < fetched.messages.length; i++) {
-        if (senderIsUser(fetched.messages[i] && fetched.messages[i].sender)) n += 1;
-      }
-      totalFloors = n;
+      const m = measureContext(fetched.messages);
+      totalFloors = m.total;
+      anchorText = m.anchorText;
+      contextSource = m.before > 0 ? "context" : "db";
     }
   } catch (_) {}
   if (totalFloors != null && through >= totalFloors) {
-    return fail("through_floor 必须小于当前总楼层数（共 " + totalFloors + " 层，最后一层是当前轮，不能压缩）");
+    return fail("through_floor 必须小于当前上下文的楼层数（共 " + totalFloors + " 层，最后一层是当前轮，不能压缩）");
   }
 
   const result = await state.withStateLock(async function () {
@@ -249,6 +326,7 @@ async function doCompress(p) {
       throughFloor: through,
       overview: overview,
       floorNotes: ordered,
+      anchorText: anchorText,
       rendered: ""
     };
     rev.rendered = state.renderSummary(rev);
@@ -260,6 +338,8 @@ async function doCompress(p) {
       rev: rev.rev,
       through_floor: through,
       total_floors: totalFloors,
+      context_source: contextSource,
+      anchor_text: anchorText,
       message: "已写入压缩 rev " + rev.rev + "：第 1–" + through + " 层将在下一轮发送前替换为摘要。",
       rendered: rev.rendered
     };
@@ -348,21 +428,6 @@ function renderMessage(m) {
   return redactSecrets(parts.join("\n"));
 }
 
-function groupFloors(messages) {
-  const floors = [];
-  let current = null;
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i] || {};
-    if (senderIsUser(m.sender)) {
-      current = { floor: floors.length + 1, messages: [m] };
-      floors.push(current);
-    } else if (current) {
-      current.messages.push(m);
-    }
-  }
-  return floors;
-}
-
 async function doExtract(p) {
   const chatId = currentChatId();
   if (!chatId) return fail("无法确定当前会话 id");
@@ -372,6 +437,9 @@ async function doExtract(p) {
   if (!Number.isFinite(from) || !Number.isFinite(to) || from < 1 || to < from) {
     return fail("需要 1 <= from_floor <= to_floor");
   }
+  let scope = p.scope == null ? "" : String(p.scope).trim().toLowerCase();
+  if (!scope) scope = "context";
+  if (scope !== "context" && scope !== "all") return fail("scope 只能是 context 或 all");
 
   let fetched;
   try {
@@ -380,11 +448,20 @@ async function doExtract(p) {
     return fail("读取会话消息失败: " + errText(e));
   }
   const messages = fetched.messages;
-
-  const floors = groupFloors(messages);
+  const measured = measureContext(messages);
+  const allFloors = groupFloors(messages, 0);
+  let floors;
+  let skipped = 0;
+  if (scope === "all") {
+    floors = allFloors;
+  } else {
+    // 上下文口径：从锚点楼层开始（与钩子看到的第 1 层对齐）
+    skipped = Math.max(0, measured.anchorFloor - 1);
+    floors = allFloors.slice(skipped);
+  }
   const total = floors.length;
   if (total === 0) {
-    return { success: true, total_floors: 0, complete: fetched.complete, message: "该会话没有用户消息楼层。", content: "" };
+    return { success: true, scope: scope, total_floors: 0, before_floors: measured.before, complete: fetched.complete, message: "该会话没有可用的用户消息楼层。", content: "" };
   }
 
   const hi = Math.min(to, total);
@@ -401,12 +478,19 @@ async function doExtract(p) {
 
   let content = blocks.join("\n\n");
   if (to > total) content += "\n\n（请求到第 " + to + " 层，实际只有 " + total + " 层）";
+  if (scope === "context" && skipped > 0) {
+    content += "\n\n（上下文第 1 层对应数据库第 " + (skipped + 1) + " 层；之前还有 " + skipped + " 层已不在上下文里，用 scope=\"all\" 可按数据库全部楼层提取）";
+  }
   if (!fetched.complete) content += "\n\n（注意：消息未完整读取——" + fetched.note + "）";
 
   return {
     success: true,
     chat_id: chatId,
+    scope: scope,
     total_floors: total,
+    before_floors: scope === "context" ? skipped : 0,
+    db_total_floors: allFloors.length,
+    anchor_floor_in_db: skipped + 1,
     from_floor: lo,
     to_floor: hi,
     message_count: messages.length,
@@ -432,17 +516,22 @@ async function doStatus(p) {
   const active = revs.length ? revs[revs.length - 1] : null;
 
   let totalFloors = null;
+  let beforeFloors = null;
+  let dbTotalFloors = null;
+  let anchorFloor = null;
+  let contextSource = "none";
   let readError = null;
   let complete = null;
   try {
     const fetched = await fetchAllMessages(chatId);
     complete = fetched.complete;
     if (!fetched.complete) readError = fetched.note;
-    let n = 0;
-    for (let i = 0; i < fetched.messages.length; i++) {
-      if (senderIsUser(fetched.messages[i] && fetched.messages[i].sender)) n += 1;
-    }
-    totalFloors = n;
+    const m = measureContext(fetched.messages);
+    totalFloors = m.total;
+    beforeFloors = m.before;
+    dbTotalFloors = groupFloors(fetched.messages, 0).length;
+    anchorFloor = m.anchorFloor;
+    contextSource = m.before > 0 ? "context" : "db";
   } catch (e) {
     readError = errText(e);
   }
@@ -454,7 +543,8 @@ async function doStatus(p) {
       rev: r.rev,
       through_floor: r.throughFloor,
       created_at: r.createdAt,
-      overview_preview: redactSecrets(String(r.overview || "").slice(0, 80))
+      overview_preview: redactSecrets(String(r.overview || "").slice(0, 80)),
+      anchor_text: r.anchorText || ""
     });
   }
 
@@ -464,6 +554,10 @@ async function doStatus(p) {
     active_rev: active ? active.rev : null,
     active_through_floor: active ? active.throughFloor : 0,
     total_floors: totalFloors,
+    before_floors: beforeFloors,
+    db_total_floors: dbTotalFloors,
+    anchor_floor_in_db: anchorFloor,
+    context_source: contextSource,
     complete: complete,
     read_error: readError,
     revisions: list,

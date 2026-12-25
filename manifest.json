@@ -2,7 +2,7 @@
   "schema_version": 1,
   "api_version": "2.0.1",
   "toolpkg_id": "com.viya.context_compressor",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "author": ["Viya"],
   "main": "main.js",
   "display_name": {

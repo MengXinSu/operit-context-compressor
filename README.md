@@ -21,10 +21,10 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `compress_context` | `through_floor:int` 必填、`overview:string` 必填、`floor_notes:array` 必填 | 写一份新修订。`floor_notes` 每项 `{floor, about, key}`，必须覆盖 1..through_floor 的每一层，缺层会报错并列出缺号。`through_floor` 必须小于当前总楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数。 |
+| `compress_context` | `through_floor:int` 必填、`overview:string` 必填、`floor_notes:array` 必填 | 写一份新修订。`floor_notes` 每项 `{floor, about, key}`，必须覆盖 1..through_floor 的每一层，缺层会报错并列出缺号。楼层号按上下文口径（最近一条官方摘要之后从 1 数）；`through_floor` 必须小于当前上下文楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数、`anchor_text`。 |
 | `undo_compression` | `steps:int` 可选（默认 1） | 从末尾弹出 steps 条修订。steps 大于现有数量则全部弹出并在 message 里说明。返回剩余修订数、当前生效 rev 和压缩范围。 |
-| `extract_floors` | `from_floor:int` 必填、`to_floor:int` 必填 | 从数据库按楼层号提取原文：用户原文 + 后续 assistant 文本 + 工具调用名与参数 + 工具结果文本，不截断。**结果会进入模型上下文**；其中的常见凭据形态（`sk-…`、`Bearer …`、`api_key: …` 等）会被替换为 `[REDACTED]`。返回 `complete` 与 `note` 标记是否完整读取。 |
-| `compression_status` | 无 | 返回 revisions 列表（rev、through_floor、created_at、overview 前 80 字）、生效 rev、从数据库数出的总楼层数，以及 `complete`/`read_error` 完整性标记。 |
+| `extract_floors` | `from_floor:int` 必填、`to_floor:int` 必填、`scope:string` 可选（默认 `context`，可选 `all`） | 从数据库按楼层号提取原文：用户原文 + 后续 assistant 文本 + 工具调用名与参数 + 工具结果文本，不截断。**结果会进入模型上下文**；其中的常见凭据形态（`sk-…`、`Bearer …`、`api_key: …` 等）会被替换为 `[REDACTED]`。`scope=context` 按上下文口径编号（官方摘要之后从 1 起），`scope=all` 按数据库全部楼层编号。返回 `complete` 与 `note` 标记是否完整读取。 |
+| `compression_status` | 无 | 返回 revisions 列表（rev、through_floor、created_at、overview 前 80 字、anchor_text）、生效 rev、上下文楼层数 `total_floors`、官方摘要之前的楼层数 `before_floors`、数据库总楼层数 `db_total_floors`、`anchor_floor_in_db`，以及 `complete`/`read_error` 完整性标记。 |
 
 ### extract_floors 的取数与数楼层方式
 
@@ -75,6 +75,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 ## 状态文件与日志
 
 - 位置：插件配置目录下的 `compression_state.json`（`getPluginConfigDir()` → `ToolPkg.getConfigDir()` 依次探测）。
+- 同目录 `context.json`：钩子记录的「本次发送上下文第 1 层用户消息开头」，每会话一条，只在变化时写；用来确认楼层编号起点没变。
 - 同目录 `debug.log`：钩子每次应用压缩或出错时追加一行，包含会话 ID、修订号、压缩到的楼层、轮次数变化或错误文本。**这是本地日志，只写不读**，不联网、不上传。
 - 结构：
 
@@ -113,7 +114,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.1.1.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.1.3.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`

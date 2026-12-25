@@ -8,6 +8,7 @@
 
 const STATE_FILE = "compression_state.json";
 const DEBUG_LOG = "debug.log";
+const CONTEXT_FILE = "context.json";
 
 let lockChain = Promise.resolve();
 let tmpSeq = 0;
@@ -268,9 +269,18 @@ function applyCompression(history, rev) {
   if (parsed.offset >= rev.throughFloor) return null;
   if (parsed.floors.length === 0) return null;
 
+  // 楼层锚点：只在没有旧摘要（offset=0）时校验——修订记录的第 1 层用户消息，
+  // 必须和当前 history 的第 1 层对得上。对不上说明楼层编号的起点变了
+  // （例如宿主新生成了一条官方摘要、或裁剪过历史），放弃替换。
+  if (parsed.offset === 0 && rev.anchorText) {
+    const firstTurn = parsed.floors[0] && parsed.floors[0].turns && parsed.floors[0].turns[0];
+    const firstText = firstTurn && typeof firstTurn.content === "string" ? firstTurn.content.trim() : "";
+    if (firstText.indexOf(rev.anchorText) !== 0) return null;
+  }
+
   // 相对当前 history 要移除的楼层数（按 1 起算的 index 上限）
   const limit = rev.throughFloor - parsed.offset;
-  // 必须至少保留最后一层（当前用户轮）；覆盖到最后一层说明对应关系不对，放弃替换
+  // 最后一层是当前待发送的轮次，必须留一层；达到或超过说明编号对不上，放弃替换
   if (limit >= parsed.floors.length) return null;
 
   const kept = [];
@@ -326,8 +336,57 @@ function normalizeFloorNotes(input) {
   return out;
 }
 
+
+
+function contextPath() {
+  const dir = getStateDir();
+  if (!dir) throw new Error("无法确定插件配置目录");
+  return dir.replace(/\/+$/, "") + "/" + CONTEXT_FILE;
+}
+
+/** 读取钩子记录的上下文锚点（每会话：第 1 层用户消息的开头） */
+async function readContextState() {
+  const p = contextPath();
+  let present = false;
+  try { present = await existsStrict(p); } catch (e) { throw new Error("上下文锚点存在性检查失败: " + errText(e)); }
+  if (!present) return { version: 1, chats: {} };
+  let raw;
+  try { raw = await readText(p); } catch (e) { throw new Error("上下文锚点读取失败: " + errText(e)); }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch (e) { return { version: 1, chats: {} }; }
+  if (!parsed || typeof parsed !== "object" || !parsed.chats || typeof parsed.chats !== "object") {
+    return { version: 1, chats: {} };
+  }
+  if (!parsed.version) parsed.version = 1;
+  return parsed;
+}
+
+async function writeContextState(ctx) {
+  const p = contextPath();
+  tmpSeq += 1;
+  const tmp = p + ".tmp." + Date.now() + "-" + tmpSeq;
+  const text = JSON.stringify(ctx, null, 2);
+  await Tools.Files.write(tmp, text, false);
+  let backText = "";
+  try {
+    const back = await Tools.Files.read(tmp);
+    backText = back && back.content != null ? String(back.content) : "";
+  } catch (e) {
+    try { await Tools.Files.deleteFile(tmp); } catch (_) {}
+    throw new Error("上下文锚点临时文件回读失败: " + errText(e));
+  }
+  if (backText.length !== text.length) {
+    try { await Tools.Files.deleteFile(tmp); } catch (_) {}
+    throw new Error("上下文锚点临时文件回读校验失败（长度不符）");
+  }
+  await Tools.Files.move(tmp, p);
+}
+
 module.exports = {
   STATE_FILE: STATE_FILE,
+  CONTEXT_FILE: CONTEXT_FILE,
+  readContextState: readContextState,
+  writeContextState: writeContextState,
   getStateDir: getStateDir,
   statePath: statePath,
   appendDebugLog: appendDebugLog,
