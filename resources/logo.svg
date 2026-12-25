@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" fill="#C4B5FD"/>
+  <g stroke="#18181B" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <!-- 上层：待压缩的楼层 -->
+    <g transform="translate(0 0)">
+      <rect x="88" y="64" width="336" height="44" rx="14" fill="#FFFFFF"/>
+      <rect x="88" y="116" width="336" height="44" rx="14" fill="#FFFFFF"/>
+      <rect x="88" y="168" width="336" height="44" rx="14" fill="#FFFFFF"/>
+      <rect x="88" y="220" width="336" height="44" rx="14" fill="#FFFFFF"/>
+    </g>
+    <!-- 向下箭头：压缩 -->
+    <path d="M256 292V336" stroke-width="16"/>
+    <path d="M222 316L256 350L290 316" stroke-width="16"/>
+    <!-- 下层：压缩后的摘要卡 -->
+    <rect x="88" y="366" width="336" height="100" rx="20" fill="#FEF3C7"/>
+    <path d="M120 398H392" stroke-width="12"/>
+    <path d="M120 424H340" stroke-width="12"/>
+    <path d="M120 448H270" stroke-width="12"/>
+    <!-- 小星点 -->
+    <path d="M430 96L438 118L460 126L438 134L430 156L422 134L400 126L422 118Z" fill="#FEF08A" stroke-width="10"/>
+  </g>
+</svg>

@@ -2,9 +2,17 @@
   "schema_version": 1,
   "api_version": "2.0.1",
   "toolpkg_id": "com.viya.context_compressor",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "author": ["Viya"],
   "main": "main.js",
+  "logo": "package_logo",
+  "resources": [
+    {
+      "key": "package_logo",
+      "path": "resources/logo.svg",
+      "mime": "image/svg+xml"
+    }
+  ],
   "display_name": {
     "zh": "自主压缩工具",
     "en": "Autonomous Compressor"

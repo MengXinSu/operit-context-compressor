@@ -6,7 +6,7 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 ARTIFACT = os.path.join(DIST, "context-compressor-v%s.toolpkg" % VERSION)
 
 # manifest.json 在根目录，路径与 zip 内一致
@@ -17,6 +17,7 @@ FILES = [
     "shared/state.js",
     "shared/guide.js",
     "shared/retrieval.js",
+    "resources/logo.svg",
     "README.md",
 ]
 

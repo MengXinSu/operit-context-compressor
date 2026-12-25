@@ -3,7 +3,7 @@
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
 - 包 ID：`com.viya.context_compressor`
-- 版本：`0.2.3`，`api_version: 2.0.1`
+- 版本：`0.2.4`，`api_version: 2.0.1`
 - 入口：`main.js`（main 上下文，注册钩子）+ `packages/context_compressor.js`（sandbox 上下文，4 个工具）
 - 共享模块：`shared/state.js`、`shared/guide.js`（压缩规范）、`shared/retrieval.js`（保存/清理）
 
@@ -136,7 +136,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.3.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.4.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`
@@ -144,6 +144,7 @@ python3 build.py
 - `shared/state.js`
 - `shared/guide.js`
 - `shared/retrieval.js`
+- `resources/logo.svg`
 - `README.md`
 
 语法检查：
@@ -158,6 +159,7 @@ node --check shared/retrieval.js
 
 ## 已验证（Operit2 真机）
 
+- v0.2.4：新增插件 logo（resources/logo.svg，manifest.logo=package_logo）。
 - v0.2.3：压缩写入只写一次状态（先存楼层正文再一次性写入修订）；`.gitignore` 加 `HANDOFF.md`；`save=true` 描述与实现对齐。
 - v0.2.2（本地 node 单测）：压缩自动保存 `compressed-…txt`（只含被压缩楼层正文，不含当前轮）；15 天前的旧文件被懒清理删掉、当天的不删；status 带 `saved_text_path`；undo 删对应文件。
 - v0.2.1（本地 node 单测）：默认 text 不含工具结果；include=all + tool_preview=30 截断并标注；tool_preview=0 只留工具名；keyword 命中/未命中；save=true 写 retrieval/ 文件；max_chars 截断；非法 include 报错。
