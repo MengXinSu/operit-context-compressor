@@ -3,15 +3,25 @@
 /**
  * 上下文压缩插件 - 共享模块
  * 同时被 main 上下文（钩子）和 sandbox 上下文（工具）加载。
- * 负责：状态文件读写（原子写）、楼层拆分、摘要渲染。
+ * 负责：状态文件读写（原子写 + 串行化）、楼层拆分、摘要渲染。
  */
 
 const STATE_FILE = "compression_state.json";
 const DEBUG_LOG = "debug.log";
 
+let lockChain = Promise.resolve();
+let tmpSeq = 0;
+
 function errText(e) {
   if (!e) return "unknown";
   return e && e.message ? String(e.message) : String(e);
+}
+
+/** 串行化「读-改-写」：同一时刻只允许一个状态操作在跑 */
+function withStateLock(fn) {
+  const run = lockChain.then(fn, fn);
+  lockChain = run.then(function () {}, function () {});
+  return run;
 }
 
 function dirCandidates() {
@@ -69,13 +79,16 @@ async function appendDebugLog(line) {
   } catch (_) {}
 }
 
-async function exists(path) {
-  try {
-    const r = await Tools.Files.exists(path);
-    return !!(r && r.exists);
-  } catch (_) {
-    return false;
+/**
+ * 严格的存在性检查：只有宿主明确返回 exists=false 才算不存在。
+ * 检查本身失败（抛错或返回异常）时向上抛错，绝不当作「不存在」。
+ */
+async function existsStrict(path) {
+  const r = await Tools.Files.exists(path);
+  if (!r || typeof r.exists !== "boolean") {
+    throw new Error("文件存在性检查返回异常");
   }
+  return r.exists;
 }
 
 async function readText(path) {
@@ -99,7 +112,13 @@ function emptyState() {
 
 async function readState() {
   const p = statePath();
-  if (!(await exists(p))) return emptyState();
+  let present;
+  try {
+    present = await existsStrict(p);
+  } catch (e) {
+    throw new Error("状态文件存在性检查失败: " + errText(e));
+  }
+  if (!present) return emptyState();
   let raw;
   try {
     raw = await readText(p);
@@ -121,7 +140,8 @@ async function readState() {
 
 async function writeState(st) {
   const p = statePath();
-  const tmp = p + ".tmp";
+  tmpSeq += 1;
+  const tmp = p + ".tmp." + Date.now() + "-" + tmpSeq;
   const text = JSON.stringify(st, null, 2);
   await Tools.Files.write(tmp, text, false);
   let backText = "";
@@ -141,14 +161,14 @@ async function writeState(st) {
 
 /* ---------------- 楼层与摘要 ---------------- */
 
-/** 识别压缩摘要轮，返回它已覆盖到的楼层号；不是摘要轮返回 null */
+/**
+ * 识别压缩摘要轮，返回它已覆盖到的楼层号；不是摘要轮返回 null。
+ * 只信任插件写入的 metadata 标记，不按正文标题猜测（避免普通消息被误认）。
+ */
 function summaryThroughFloor(turn) {
   if (!turn) return null;
   const meta = turn.metadata && turn.metadata.contextCompressor;
   if (meta && typeof meta.throughFloor === "number") return meta.throughFloor;
-  const c = typeof turn.content === "string" ? turn.content : "";
-  const m = /^【上下文压缩摘要｜rev\s*\d+｜已压缩第\s*1[–\-](\d+)\s*层】/.exec(c);
-  if (m) return Number(m[1]);
   return null;
 }
 
@@ -224,20 +244,40 @@ function makeSummaryTurn(rev) {
   };
 }
 
+/** 楼层笔记必须严格覆盖 1..throughFloor */
+function notesCoverRange(rev) {
+  const notes = Array.isArray(rev.floorNotes) ? rev.floorNotes : null;
+  if (!notes || notes.length !== rev.throughFloor) return false;
+  for (let i = 0; i < notes.length; i++) {
+    if (!notes[i] || notes[i].floor !== i + 1) return false;
+  }
+  return true;
+}
+
 /**
- * 用最新 revision 重组 history。不需要压缩（已覆盖或没有可移除楼层）时返回 null。
+ * 用最新 revision 重组 history。
+ * 任何一项校验不通过（笔记范围不对、会覆盖最后一层、对应关系无法确认）都返回 null，
+ * 保留原历史。当前待发送的用户轮（最后一层）始终保留。
  */
 function applyCompression(history, rev) {
   if (!rev || typeof rev.throughFloor !== "number") return null;
+  if (rev.throughFloor < 1) return null;
+  if (!notesCoverRange(rev)) return null;
+
   const parsed = splitFloors(history);
   if (parsed.offset >= rev.throughFloor) return null;
+  if (parsed.floors.length === 0) return null;
+
+  // 相对当前 history 要移除的楼层数（按 1 起算的 index 上限）
+  const limit = rev.throughFloor - parsed.offset;
+  // 必须至少保留最后一层（当前用户轮）；覆盖到最后一层说明对应关系不对，放弃替换
+  if (limit >= parsed.floors.length) return null;
 
   const kept = [];
   let removed = 0;
   for (let i = 0; i < parsed.floors.length; i++) {
     const f = parsed.floors[i];
-    const absoluteFloor = parsed.offset + f.index;
-    if (absoluteFloor <= rev.throughFloor) {
+    if (f.index <= limit) {
       removed += 1;
     } else {
       kept.push(f);
@@ -291,6 +331,7 @@ module.exports = {
   getStateDir: getStateDir,
   statePath: statePath,
   appendDebugLog: appendDebugLog,
+  withStateLock: withStateLock,
   readState: readState,
   writeState: writeState,
   emptyState: emptyState,
