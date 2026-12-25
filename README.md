@@ -31,8 +31,8 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `compress_context` | `through_floor:int` 必填；`overview:string`、`floor_notes:array`、`extra_requirements:string` 可选 | 两步式。① 只传 `through_floor` → 不写入，返回压缩规范 `guide` 和第 1..through_floor 层清单；② 带上 `overview` + `floor_notes` 再调 → 写入新修订。`floor_notes` 每项 `{floor, about, key, body}`，必须覆盖 1..through_floor 且 `body` 非空，缺层或缺正文会报错。楼层号按上下文口径（最近一条官方摘要之后从 1 数）；`through_floor` 必须小于当前上下文楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数、`anchor_text`。 |
-| `undo_compression` | `steps:int` 可选（默认 1） | 从末尾弹出 steps 条修订。steps 大于现有数量则全部弹出并在 message 里说明。返回剩余修订数、当前生效 rev 和压缩范围。 |
+| `compress_context` | `through_floor:int` 必填；`overview:string`、`floor_notes:array`、`extra_requirements:string` 可选 | 两步式。① 只传 `through_floor` → 不写入，返回压缩规范 `guide` 和第 1..through_floor 层清单；② 带上 `overview` + `floor_notes` 再调 → 写入新修订，并把这次被压缩的楼层正文自动保存到 `retrieval/`（返回 `saved_text_path`），同时懒清理超过 14 天的旧文件（返回 `cleaned_files`）。`floor_notes` 每项 `{floor, about, key, body}`，必须覆盖 1..through_floor 且 `body` 非空，缺层或缺正文会报错。楼层号按上下文口径（最近一条官方摘要之后从 1 数）；`through_floor` 必须小于当前上下文楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数、`anchor_text`、`saved_text_path`。 |
+| `undo_compression` | `steps:int` 可选（默认 1） | 从末尾弹出 steps 条修订，并删掉这些修订对应的楼层正文文件（返回 `removed_files`）。steps 大于现有数量则全部弹出并在 message 里说明。返回剩余修订数、当前生效 rev 和压缩范围。 |
 | `extract_floors` | `from_floor:int` 必填、`to_floor:int` 必填、`scope:string` 可选（默认 `context`，可选 `all`） | 从数据库按楼层号提取原文：用户原文 + 后续 assistant 文本 + 工具调用名与参数 + 工具结果文本，不截断。**结果会进入模型上下文**；其中的常见凭据形态（`sk-…`、`Bearer …`、`api_key: …` 等）会被替换为 `[REDACTED]`。`scope=context` 按上下文口径编号（官方摘要之后从 1 起），`scope=all` 按数据库全部楼层编号。返回 `complete` 与 `note` 标记是否完整读取。 |
 | `compression_status` | 无 | 返回 revisions 列表（rev、through_floor、created_at、overview 前 80 字、anchor_text）、生效 rev、上下文楼层数 `total_floors`、官方摘要之前的楼层数 `before_floors`、数据库总楼层数 `db_total_floors`、`anchor_floor_in_db`，以及 `complete`/`read_error` 完整性标记。 |
 
@@ -122,19 +122,28 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 - 写临时文件 → 回读校验长度 → `Tools.Files.move` 覆盖。
 - 存在性检查是严格的：只有宿主明确返回 `exists=false` 才当文件不存在；检查失败或抛错时直接报错结束本次写入，**不会用空状态覆盖已有修订**。文件存在但读/解析失败同样抛错，不静默当空。
 
+## 压缩时自动保存与清理（shared/retrieval.js）
+
+- `compress_context` 写入修订时，顺带把**本次被压缩的第 1..through_floor 层正文**（只 text）写到 `retrieval/compressed-<chat8>-rev<N>-1-<M>-<ts>.txt`，路径记进修订的 `savedTextPath`，响应返回 `saved_text_path`，`compression_status` 的每个 revision 也带 `saved_text_path`。
+- `undo_compression` 弹出修订时顺手删掉它对应的文件（返回 `removed_files`）。
+- **懒清理**：每次 `compress_context` 写入时顺带调用 `retrieval.cleanupOld()`，删掉 `retrieval/` 下文件名时间戳超过 **14 天** 的 `compressed-*` / `floors-*` 文件。没有定时器、不占后台。按文件名里的 ISO 时间戳判断（`lastModified` 是格式化字符串不可靠）。
+- 删了不影响原文：数据库不动，`extract_floors(..., save=true)` 随时能再生成。
+- 文件名：压缩 `compressed-<chat8>-rev<N>-1-<M>-<ts>.txt`；召回 `floors-<chat8>-<lo>-<hi>[-kw]-<ts>.txt`；时间戳格式 `2026-12-25T16-55-45-645Z`。
+
 ## 构建
 
 ```bash
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.0.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.2.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`
 - `packages/context_compressor.js`
 - `shared/state.js`
 - `shared/guide.js`
+- `shared/retrieval.js`
 - `README.md`
 
 语法检查：
@@ -144,10 +153,12 @@ node --check main.js
 node --check packages/context_compressor.js
 node --check shared/state.js
 node --check shared/guide.js
+node --check shared/retrieval.js
 ```
 
 ## 已验证（Operit2 真机）
 
+- v0.2.2（本地 node 单测）：压缩自动保存 `compressed-…txt`（只含被压缩楼层正文，不含当前轮）；15 天前的旧文件被懒清理删掉、当天的不删；status 带 `saved_text_path`；undo 删对应文件。
 - v0.2.1（本地 node 单测）：默认 text 不含工具结果；include=all + tool_preview=30 截断并标注；tool_preview=0 只留工具名；keyword 命中/未命中；save=true 写 retrieval/ 文件；max_chars 截断；非法 include 报错。
 - v0.2.1 真机：`extract_floors` 默认 text 返回 2439 字（第 1 层）；`keyword` 命中 8 行带行号、未命中给提示；`save=true` 写 `retrieval/floors-<chat>-<lo>-<hi>-<ts>.txt` 并返回路径。
 - **实测发现**：宿主 `getMessagesRange/getMessages` 返回的消息已被清掉工具调用、工具结果和状态 XML（官方文档如此写），所以 `include=tools|all` 目前取不到工具内容——`tool_preview` 是预留，不是当前主要限制手段；真正起作用的是 `include=text` 默认、`keyword`、`max_chars`、`save`。

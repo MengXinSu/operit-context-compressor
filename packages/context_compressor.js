@@ -15,8 +15,8 @@
         {
             "name": "compress_context",
             "description": {
-                "zh": "把第 1 层到 through_floor 层的对话压缩成一份带楼层索引和逐层正文的摘要，下一轮发送前替换掉原文。分两步调用：① 只传 through_floor → 不写入，返回【压缩规范】（官方对话摘要格式 + 逐层正文要求）和这 N 层的楼层清单；② 按规范写好，再带上 overview 和 floor_notes 调一次 → 写入修订。用户没提额外要求时按官方规范压缩。只作用于当前会话。楼层号按宿主上下文口径：最近一条官方摘要（sender=summary）之后的 USER 轮从 1 开始计数。",
-                "en": "Compress floors 1..through_floor into a summary with a floor index and per-floor body text; a hook swaps the originals out before the next send. Two-step call: (1) pass only through_floor -> nothing is written; returns the compression guide (official conversation-summary format + per-floor body rules) and the list of those floors; (2) follow the guide and call again with overview and floor_notes -> writes the revision. Without extra user instructions, compress by the official spec. Only affects the current chat. Floors are numbered from 1 starting after the latest official summary (sender=summary)."
+                "zh": "把第 1 层到 through_floor 层的对话压缩成一份带楼层索引和逐层正文的摘要，下一轮发送前替换掉原文。分两步调用：① 只传 through_floor → 不写入，返回【压缩规范】（官方对话摘要格式 + 逐层正文要求）和这 N 层的楼层清单；② 按规范写好，再带上 overview 和 floor_notes 调一次 → 写入修订，并把这次被压缩的楼层正文自动保存到 retrieval/ 下的 txt（返回 saved_text_path，可用 grep/read 查），同时顺带清理超过 14 天的旧文件。用户没提额外要求时按官方规范压缩。只作用于当前会话。楼层号按宿主上下文口径：最近一条官方摘要（sender=summary）之后的 USER 轮从 1 开始计数。",
+                "en": "Compress floors 1..through_floor into a summary with a floor index and per-floor body text; a hook swaps the originals out before the next send. Two-step call: (1) pass only through_floor -> nothing is written; returns the compression guide (official conversation-summary format + per-floor body rules) and the list of those floors; (2) follow the guide and call again with overview and floor_notes -> writes the revision, auto-saves the compressed floors' text to a txt under retrieval/ (returns saved_text_path for grep/read), and lazily deletes files older than 14 days. Without extra user instructions, compress by the official spec. Only affects the current chat. Floors are numbered from 1 starting after the latest official summary (sender=summary)."
             },
             "parameters": [
                 {
@@ -51,8 +51,8 @@
         {
             "name": "undo_compression",
             "description": {
-                "zh": "撤销最近的压缩修订（默认 1 步），弹出末尾的修订。只作用于当前会话。",
-                "en": "Undo the most recent compression revisions (default 1 step) by popping them from the end. Only affects the current chat."
+                "zh": "撤销最近的压缩修订（默认 1 步），弹出末尾的修订，并删掉对应修订保存的楼层正文文件（原文仍在数据库，可用 extract_floors 重新生成）。只作用于当前会话。",
+                "en": "Undo the most recent compression revisions (default 1 step) by popping them from the end, and delete the floor-text files saved for those revisions (the originals stay in the database and can be regenerated with extract_floors). Only affects the current chat."
             },
             "parameters": [
                 {
@@ -136,6 +136,7 @@
 
 const state = require("../shared/state.js");
 const guide = require("../shared/guide.js");
+const retrieval = require("../shared/retrieval.js");
 
 /* ---------- 通用 ---------- */
 
@@ -395,6 +396,7 @@ async function doCompress(p) {
   let totalFloors = null;
   let anchorText = "";
   let contextSource = "none";
+  let floorsText = "";
   try {
     const fetched = await fetchAllMessages(chatId);
     if (fetched.complete) {
@@ -402,6 +404,23 @@ async function doCompress(p) {
       totalFloors = m.total;
       anchorText = m.anchorText;
       contextSource = m.before > 0 ? "context" : "db";
+      // 顺带把第 1..through 层正文拼出来，压缩时自动落盘（供 grep/read）
+      try {
+        const all = groupFloors(fetched.messages, 0);
+        const skipped = Math.max(0, m.anchorFloor - 1);
+        const ctxFloors = all.slice(skipped);
+        const hi = Math.min(through, ctxFloors.length);
+        const blocks = [];
+        for (let f = 1; f <= hi; f++) {
+          const fl = ctxFloors[f - 1];
+          const lines = ["===== 第 " + f + " 层 ====="];
+          for (let i = 0; i < fl.messages.length; i++) {
+            lines.push(renderMessage(fl.messages[i], { include: "text" }));
+          }
+          blocks.push(lines.join("\n"));
+        }
+        floorsText = blocks.join("\n\n");
+      } catch (_) {}
     }
   } catch (_) {}
   if (totalFloors != null && through >= totalFloors) {
@@ -424,11 +443,25 @@ async function doCompress(p) {
       overview: overview,
       floorNotes: ordered,
       anchorText: anchorText,
-      rendered: ""
+      rendered: "",
+      savedTextPath: ""
     };
     rev.rendered = state.renderSummary(rev);
     revs.push(rev);
     await state.writeState(st);
+
+    // 自动保存本次压缩的楼层正文 + 懒清理超过 14 天的旧文件
+    let savedTextPath = "";
+    let cleaned = 0;
+    try {
+      const dir = state.getStateDir();
+      if (dir && floorsText) {
+        savedTextPath = await retrieval.saveCompressedText(dir, chatId, rev, floorsText);
+        rev.savedTextPath = savedTextPath;
+        await state.writeState(st);
+      }
+      if (dir) cleaned = await retrieval.cleanupOld(dir);
+    } catch (_) {}
 
     return {
       success: true,
@@ -437,7 +470,9 @@ async function doCompress(p) {
       total_floors: totalFloors,
       context_source: contextSource,
       anchor_text: anchorText,
-      message: "已写入压缩 rev " + rev.rev + "：第 1–" + through + " 层将在下一轮发送前替换为摘要。",
+      saved_text_path: savedTextPath,
+      cleaned_files: cleaned,
+      message: "已写入压缩 rev " + rev.rev + "：第 1–" + through + " 层将在下一轮发送前替换为摘要。" + (savedTextPath ? "本次楼层正文已保存到 " + savedTextPath : ""),
       rendered: rev.rendered
     };
   });
@@ -466,14 +501,24 @@ async function doUndo(p) {
 
     const before = chat.revisions.length;
     const removed = Math.min(steps, before);
-    chat.revisions.splice(before - removed, removed);
+    const popped = chat.revisions.splice(before - removed, removed);
     await state.writeState(st);
+
+    // 撤销时顺手删掉对应修订保存的楼层正文文件（删了也能用 extract_floors 重新生成）
+    let removedFiles = 0;
+    for (let i = 0; i < popped.length; i++) {
+      const r = popped[i];
+      if (r && r.savedTextPath) {
+        if (await retrieval.removeFile(r.savedTextPath)) removedFiles += 1;
+      }
+    }
 
     const remaining = chat.revisions.length;
     const active = remaining ? chat.revisions[remaining - 1] : null;
     return {
       success: true,
       removed: removed,
+      removed_files: removedFiles,
       remaining: remaining,
       active_rev: active ? active.rev : null,
       active_through_floor: active ? active.throughFloor : 0,
@@ -645,19 +690,15 @@ async function doExtract(p) {
     try {
       const dir = state.getStateDir();
       if (!dir) throw new Error("无法确定插件配置目录");
-      const base = dir.replace(/\/+$/, "");
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const suffix = keyword ? "-kw" : "";
-      const name = "floors-" + chatId.slice(0, 8) + "-" + lo + "-" + hi + suffix + "-" + stamp + ".txt";
       const payload = keyword ? hitLines.join("\n") : content;
-      let target = base + "/retrieval/" + name;
       try {
-        await Tools.Files.write(target, payload, false);
+        savedPath = await retrieval.saveRetrievedText(dir, chatId, lo, hi, keyword, payload);
       } catch (_) {
-        target = base + "/" + name;
-        await Tools.Files.write(target, payload, false);
+        const base = dir.replace(/\/+$/, "");
+        const name = "floors-" + chatId.slice(0, 8) + "-" + lo + "-" + hi + (keyword ? "-kw" : "") + "-" + retrieval.stampNow() + ".txt";
+        savedPath = base + "/" + name;
+        await Tools.Files.write(savedPath, payload, false);
       }
-      savedPath = target;
     } catch (e) {
       return fail("写入召回文件失败: " + errText(e));
     }
@@ -752,7 +793,8 @@ async function doStatus(p) {
       through_floor: r.throughFloor,
       created_at: r.createdAt,
       overview_preview: redactSecrets(String(r.overview || "").slice(0, 80)),
-      anchor_text: r.anchorText || ""
+      anchor_text: r.anchorText || "",
+      saved_text_path: r.savedTextPath || ""
     });
   }
 
