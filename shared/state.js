@@ -1,0 +1,305 @@
+"use strict";
+
+/**
+ * 上下文压缩插件 - 共享模块
+ * 同时被 main 上下文（钩子）和 sandbox 上下文（工具）加载。
+ * 负责：状态文件读写（原子写）、楼层拆分、摘要渲染。
+ */
+
+const STATE_FILE = "compression_state.json";
+const DEBUG_LOG = "debug.log";
+
+function errText(e) {
+  if (!e) return "unknown";
+  return e && e.message ? String(e.message) : String(e);
+}
+
+function dirCandidates() {
+  const out = [];
+  try {
+    if (typeof getPluginConfigDir === "function") {
+      const d = getPluginConfigDir();
+      if (d) out.push(String(d));
+    }
+  } catch (_) {}
+  try {
+    if (typeof getPluginConfigDir === "function") {
+      const d = getPluginConfigDir("com.viya.context_compressor");
+      if (d) out.push(String(d));
+    }
+  } catch (_) {}
+  try {
+    if (typeof ToolPkg !== "undefined" && ToolPkg && typeof ToolPkg.getConfigDir === "function") {
+      const d = ToolPkg.getConfigDir();
+      if (d) out.push(String(d));
+    }
+  } catch (_) {}
+  try {
+    if (typeof getConfigDir === "function") {
+      const d = getConfigDir();
+      if (d) out.push(String(d));
+    }
+  } catch (_) {}
+  return out;
+}
+
+function getStateDir() {
+  const c = dirCandidates();
+  return c.length ? c[0] : "";
+}
+
+function statePath() {
+  const dir = getStateDir();
+  if (!dir) throw new Error("无法确定插件配置目录");
+  return dir.replace(/\/+$/, "") + "/" + STATE_FILE;
+}
+
+function debugLogPath() {
+  const dir = getStateDir();
+  if (!dir) return "";
+  return dir.replace(/\/+$/, "") + "/" + DEBUG_LOG;
+}
+
+async function appendDebugLog(line) {
+  try {
+    const p = debugLogPath();
+    if (!p) return;
+    const stamp = new Date().toISOString();
+    await Tools.Files.write(p, "[" + stamp + "] " + line + "\n", true);
+  } catch (_) {}
+}
+
+async function exists(path) {
+  try {
+    const r = await Tools.Files.exists(path);
+    return !!(r && r.exists);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function readText(path) {
+  let lastErr = null;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const r = await Tools.Files.read(path);
+      const c = r && r.content != null ? String(r.content) : "";
+      if (c.trim().length > 0) return c;
+      lastErr = new Error("读取内容为空");
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error("读取失败");
+}
+
+function emptyState() {
+  return { version: 1, chats: {} };
+}
+
+async function readState() {
+  const p = statePath();
+  if (!(await exists(p))) return emptyState();
+  let raw;
+  try {
+    raw = await readText(p);
+  } catch (e) {
+    throw new Error("状态文件读取失败: " + errText(e));
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    throw new Error("状态文件 JSON 解析失败: " + errText(e));
+  }
+  if (!parsed || typeof parsed !== "object" || !parsed.chats || typeof parsed.chats !== "object") {
+    throw new Error("状态文件结构异常");
+  }
+  if (!parsed.version) parsed.version = 1;
+  return parsed;
+}
+
+async function writeState(st) {
+  const p = statePath();
+  const tmp = p + ".tmp";
+  const text = JSON.stringify(st, null, 2);
+  await Tools.Files.write(tmp, text, false);
+  let backText = "";
+  try {
+    const back = await Tools.Files.read(tmp);
+    backText = back && back.content != null ? String(back.content) : "";
+  } catch (e) {
+    try { await Tools.Files.deleteFile(tmp); } catch (_) {}
+    throw new Error("临时文件回读失败: " + errText(e));
+  }
+  if (backText.length !== text.length) {
+    try { await Tools.Files.deleteFile(tmp); } catch (_) {}
+    throw new Error("临时文件回读校验失败（长度不符）");
+  }
+  await Tools.Files.move(tmp, p);
+}
+
+/* ---------------- 楼层与摘要 ---------------- */
+
+/** 识别压缩摘要轮，返回它已覆盖到的楼层号；不是摘要轮返回 null */
+function summaryThroughFloor(turn) {
+  if (!turn) return null;
+  const meta = turn.metadata && turn.metadata.contextCompressor;
+  if (meta && typeof meta.throughFloor === "number") return meta.throughFloor;
+  const c = typeof turn.content === "string" ? turn.content : "";
+  const m = /^【上下文压缩摘要｜rev\s*\d+｜已压缩第\s*1[–\-](\d+)\s*层】/.exec(c);
+  if (m) return Number(m[1]);
+  return null;
+}
+
+/**
+ * 把 history 拆成：system / leading(楼层0) / floors / offset
+ * offset 来自已存在的压缩摘要轮（说明宿主把上次替换结果传回来了）
+ */
+function splitFloors(history) {
+  const system = [];
+  const leading = [];
+  const floors = [];
+  let offset = 0;
+  let seenUser = false;
+  let current = null;
+
+  for (let i = 0; i < history.length; i++) {
+    const t = history[i];
+    if (!t) continue;
+    const covered = summaryThroughFloor(t);
+    if (covered != null) {
+      if (covered > offset) offset = covered;
+      continue;
+    }
+    const kind = String(t.kind || "").toUpperCase();
+    if (kind === "SYSTEM") {
+      system.push(t);
+      continue;
+    }
+    if (kind === "USER") {
+      seenUser = true;
+      current = { index: floors.length + 1, turns: [t] };
+      floors.push(current);
+      continue;
+    }
+    if (!seenUser) {
+      leading.push(t);
+      continue;
+    }
+    if (current) current.turns.push(t);
+  }
+
+  return { system: system, leading: leading, floors: floors, offset: offset };
+}
+
+function renderSummary(rev) {
+  const lines = [];
+  lines.push("【上下文压缩摘要｜rev " + rev.rev + "｜已压缩第 1–" + rev.throughFloor + " 层】");
+  lines.push(String(rev.overview == null ? "" : rev.overview).trim());
+  lines.push("");
+  lines.push("楼层索引：");
+  const notes = Array.isArray(rev.floorNotes) ? rev.floorNotes : [];
+  for (let i = 0; i < notes.length; i++) {
+    const n = notes[i] || {};
+    const about = n.about == null ? "" : String(n.about);
+    const key = n.key == null ? "" : String(n.key);
+    lines.push("- 第 " + n.floor + " 层：" + about + (key ? "｜" + key : ""));
+  }
+  lines.push("");
+  lines.push("（第 1–" + rev.throughFloor + " 层原文已移出上下文；需要原文可调用 extract_floors 按楼层提取）");
+  return lines.join("\n");
+}
+
+function makeSummaryTurn(rev) {
+  return {
+    kind: "SUMMARY",
+    content: rev.rendered && String(rev.rendered).length ? String(rev.rendered) : renderSummary(rev),
+    metadata: {
+      contextCompressor: {
+        rev: rev.rev,
+        throughFloor: rev.throughFloor
+      }
+    }
+  };
+}
+
+/**
+ * 用最新 revision 重组 history。不需要压缩（已覆盖或没有可移除楼层）时返回 null。
+ */
+function applyCompression(history, rev) {
+  if (!rev || typeof rev.throughFloor !== "number") return null;
+  const parsed = splitFloors(history);
+  if (parsed.offset >= rev.throughFloor) return null;
+
+  const kept = [];
+  let removed = 0;
+  for (let i = 0; i < parsed.floors.length; i++) {
+    const f = parsed.floors[i];
+    const absoluteFloor = parsed.offset + f.index;
+    if (absoluteFloor <= rev.throughFloor) {
+      removed += 1;
+    } else {
+      kept.push(f);
+    }
+  }
+  if (removed <= 0) return null;
+
+  const out = [];
+  for (let i = 0; i < parsed.system.length; i++) out.push(parsed.system[i]);
+  for (let i = 0; i < parsed.leading.length; i++) out.push(parsed.leading[i]);
+  out.push(makeSummaryTurn(rev));
+  for (let i = 0; i < kept.length; i++) {
+    const turns = kept[i].turns;
+    for (let j = 0; j < turns.length; j++) out.push(turns[j]);
+  }
+  return out;
+}
+
+function resolveChatId(payload) {
+  if (!payload) return "";
+  if (payload.chatId) return String(payload.chatId);
+  const ctx = payload.metadata && payload.metadata.executionContext;
+  if (ctx && ctx.chatId) return String(ctx.chatId);
+  return "";
+}
+
+/** 把参数里的 floor_notes 归一化成数组（兼容 JSON 字符串传参） */
+function normalizeFloorNotes(input) {
+  let arr = input;
+  if (typeof arr === "string") {
+    try { arr = JSON.parse(arr); } catch (_) { return null; }
+  }
+  if (!Array.isArray(arr)) return null;
+  const out = [];
+  for (let i = 0; i < arr.length; i++) {
+    const n = arr[i];
+    if (!n || typeof n !== "object") return null;
+    const floor = Number(n.floor);
+    if (!Number.isFinite(floor)) return null;
+    out.push({
+      floor: Math.floor(floor),
+      about: n.about == null ? "" : String(n.about),
+      key: n.key == null ? "" : String(n.key)
+    });
+  }
+  return out;
+}
+
+module.exports = {
+  STATE_FILE: STATE_FILE,
+  getStateDir: getStateDir,
+  statePath: statePath,
+  appendDebugLog: appendDebugLog,
+  readState: readState,
+  writeState: writeState,
+  emptyState: emptyState,
+  splitFloors: splitFloors,
+  summaryThroughFloor: summaryThroughFloor,
+  renderSummary: renderSummary,
+  makeSummaryTurn: makeSummaryTurn,
+  applyCompression: applyCompression,
+  resolveChatId: resolveChatId,
+  normalizeFloorNotes: normalizeFloorNotes,
+  errText: errText
+};
