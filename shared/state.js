@@ -227,6 +227,19 @@ function renderSummary(rev) {
     const key = n.key == null ? "" : String(n.key);
     lines.push("- 第 " + n.floor + " 层：" + about + (key ? "｜" + key : ""));
   }
+  const bodies = [];
+  for (let i = 0; i < notes.length; i++) {
+    const n = notes[i] || {};
+    const body = n.body == null ? "" : String(n.body).trim();
+    if (!body) continue;
+    const about = n.about == null ? "" : String(n.about).trim();
+    bodies.push("### 第 " + n.floor + " 层" + (about ? " · " + about : "") + "\n" + body);
+  }
+  if (bodies.length) {
+    lines.push("");
+    lines.push("楼层正文：");
+    lines.push(bodies.join("\n\n"));
+  }
   lines.push("");
   lines.push("（第 1–" + rev.throughFloor + " 层原文已移出上下文；需要原文可调用 extract_floors 按楼层提取）");
   return lines.join("\n");
@@ -330,7 +343,8 @@ function normalizeFloorNotes(input) {
     out.push({
       floor: Math.floor(floor),
       about: n.about == null ? "" : String(n.about),
-      key: n.key == null ? "" : String(n.key)
+      key: n.key == null ? "" : String(n.key),
+      body: n.body == null ? "" : String(n.body)
     });
   }
   return out;

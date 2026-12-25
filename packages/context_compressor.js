@@ -15,8 +15,8 @@
         {
             "name": "compress_context",
             "description": {
-                "zh": "写入一份新的压缩修订：把第 1 层到 through_floor 层的对话替换为摘要。必须提供总览和覆盖每一层的楼层笔记。只作用于当前会话。楼层号按宿主上下文口径：最近一条官方摘要（sender=summary）之后的 USER 轮从 1 开始计数。",
-                "en": "Write a new compression revision: replace floors 1..through_floor with a summary. Requires an overview and per-floor notes covering every floor. Only affects the current chat. Floors are numbered from 1 starting after the latest official summary (sender=summary)."
+                "zh": "把第 1 层到 through_floor 层的对话压缩成一份带楼层索引和逐层正文的摘要，下一轮发送前替换掉原文。分两步调用：① 只传 through_floor → 不写入，返回【压缩规范】（官方对话摘要格式 + 逐层正文要求）和这 N 层的楼层清单；② 按规范写好，再带上 overview 和 floor_notes 调一次 → 写入修订。用户没提额外要求时按官方规范压缩。只作用于当前会话。楼层号按宿主上下文口径：最近一条官方摘要（sender=summary）之后的 USER 轮从 1 开始计数。",
+                "en": "Compress floors 1..through_floor into a summary with a floor index and per-floor body text; a hook swaps the originals out before the next send. Two-step call: (1) pass only through_floor -> nothing is written; returns the compression guide (official conversation-summary format + per-floor body rules) and the list of those floors; (2) follow the guide and call again with overview and floor_notes -> writes the revision. Without extra user instructions, compress by the official spec. Only affects the current chat. Floors are numbered from 1 starting after the latest official summary (sender=summary)."
             },
             "parameters": [
                 {
@@ -27,18 +27,24 @@
                 },
                 {
                     "name": "overview",
-                    "description": {"zh": "整体摘要正文", "en": "Overall summary text"},
+                    "description": {"zh": "整体摘要正文（第二步填；按第一步返回的官方格式写）", "en": "Overall summary text (second step; follow the official format returned by the first step)"},
                     "type": "string",
-                    "required": true
+                    "required": false
                 },
                 {
                     "name": "floor_notes",
                     "description": {
-                        "zh": "楼层笔记数组，每个元素 {floor, about, key}，必须覆盖 1..through_floor 的每一层",
-                        "en": "Array of {floor, about, key} notes covering every floor from 1 to through_floor"
+                        "zh": "楼层笔记数组，每个元素 {floor, about, key, body}，必须覆盖 1..through_floor 的每一层；body 是该层的压缩正文（第二步填）",
+                        "en": "Array of {floor, about, key, body} notes covering every floor from 1 to through_floor; body is the compressed text of that floor (second step)"
                     },
                     "type": "array",
-                    "required": true
+                    "required": false
+                },
+                {
+                    "name": "extra_requirements",
+                    "description": {"zh": "可选的额外压缩要求（例如「保留所有路径和 commit」）。会叠加在官方规范之后；不传就完全按官方规范", "en": "Optional extra compression requirements; appended after the official spec. Omit to follow the official spec alone"},
+                    "type": "string",
+                    "required": false
                 }
             ]
         },
@@ -99,6 +105,7 @@
 "use strict";
 
 const state = require("../shared/state.js");
+const guide = require("../shared/guide.js");
 
 /* ---------- 通用 ---------- */
 
@@ -280,11 +287,62 @@ async function doCompress(p) {
   if (!Number.isFinite(through) || through < 1) {
     return fail("through_floor 必须是 >= 1 的整数");
   }
+
   const overview = p.overview == null ? "" : String(p.overview).trim();
-  if (!overview) return fail("overview 不能为空");
+  const hasNotes = p.floor_notes != null && !(typeof p.floor_notes === "string" && !p.floor_notes.trim());
+  const hasOverview = overview.length > 0;
+
+  // 第一步：只有 through_floor → 返回压缩规范 + 楼层清单，不写入
+  if (!hasOverview && !hasNotes) {
+    let floorsList = [];
+    let totalFloors = null;
+    let contextSource = "none";
+    let fetchedNote = "";
+    try {
+      const fetched = await fetchAllMessages(chatId);
+      fetchedNote = fetched.note || "";
+      const m = measureContext(fetched.messages);
+      totalFloors = m.total;
+      contextSource = m.before > 0 ? "context" : "db";
+      const all = groupFloors(fetched.messages, 0);
+      const skipped = Math.max(0, m.anchorFloor - 1);
+      const ctxFloors = all.slice(skipped);
+      const hi = Math.min(through, ctxFloors.length);
+      for (let f = 1; f <= hi; f++) {
+        const fl = ctxFloors[f - 1];
+        const first = fl.messages[0] || {};
+        const preview = redactSecrets(String(first.content == null ? "" : first.content).replace(/\s+/g, " ").trim()).slice(0, 120);
+        floorsList.push({
+          floor: f,
+          user_preview: preview,
+          message_count: fl.messages.length
+        });
+      }
+    } catch (e) {
+      fetchedNote = errText(e);
+    }
+    if (totalFloors != null && through >= totalFloors) {
+      return fail("through_floor 必须小于当前上下文的楼层数（共 " + totalFloors + " 层，最后一层是当前轮，不能压缩）");
+    }
+    return {
+      success: true,
+      step: "guide",
+      written: false,
+      through_floor: through,
+      total_floors: totalFloors,
+      context_source: contextSource,
+      floors: floorsList,
+      note: fetchedNote,
+      guide: guide.buildGuide(p.extra_requirements),
+      message: "第一步：未写入。按 guide 写好 overview 和 floor_notes（每层含 floor/about/key/body），再带上这两个参数调一次 compress_context 才会写入。"
+    };
+  }
+
+  // 第二步：写修订
+  if (!hasOverview) return fail("overview 不能为空（第一步只传 through_floor，第二步再带 overview + floor_notes）");
 
   const notes = state.normalizeFloorNotes(p.floor_notes);
-  if (!notes) return fail("floor_notes 必须是数组，元素形如 {floor, about, key}");
+  if (!notes) return fail("floor_notes 必须是数组，元素形如 {floor, about, key, body}");
 
   const byFloor = {};
   for (let i = 0; i < notes.length; i++) byFloor[notes[i].floor] = notes[i];
@@ -293,6 +351,15 @@ async function doCompress(p) {
   if (missing.length) return fail("floor_notes 缺少楼层: " + missing.join(", "));
   const ordered = [];
   for (let f = 1; f <= through; f++) ordered.push(byFloor[f]);
+
+  const emptyBody = [];
+  for (let f = 1; f <= through; f++) {
+    const b = ordered[f - 1] && ordered[f - 1].body != null ? String(ordered[f - 1].body).trim() : "";
+    if (!b) emptyBody.push(f);
+  }
+  if (emptyBody.length) {
+    return fail("floor_notes 缺少压缩正文 body 的楼层: " + emptyBody.join(", ") + "（每层都要有 body，不能只给 about/key）");
+  }
 
   // 上下文楼层数（钩子记录的口径）：最后一层是当前轮，不允许一起压掉
   let totalFloors = null;

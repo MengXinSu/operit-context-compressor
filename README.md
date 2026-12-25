@@ -3,9 +3,19 @@
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
 - 包 ID：`com.viya.context_compressor`
-- 版本：`0.1.1`，`api_version: 2.0.1`
+- 版本：`0.2.0`，`api_version: 2.0.1`
 - 入口：`main.js`（main 上下文，注册钩子）+ `packages/context_compressor.js`（sandbox 上下文，4 个工具）
-- 共享模块：`shared/state.js`（main 与 sandbox 共用）
+- 共享模块：`shared/state.js`、`shared/guide.js`（main 与 sandbox 共用；guide.js 放压缩规范）
+
+## 压缩规范（shared/guide.js）
+
+`compress_context` 分两步：只传 `through_floor` 时不写入，返回 `guide`（压缩规范）+ 这 N 层的楼层清单（`floors: [{floor, user_preview, message_count}]`）；AI 按规范写好 `overview` 和 `floor_notes`，再带上它们调一次才写入。
+
+`guide` 内容：
+
+1. **overview**：默认按 Operit 官方对话摘要提示词（`FunctionalPrompts.kt` 的 `SUMMARY_PROMPT`）——固定骨架「==========对话摘要==========」+【核心任务状态】【互动情节与设定】【对话历程与概要】【关键信息与上下文】+ 格式/内容要求。
+2. **floor_notes**：每层 `{floor, about, key, body}`，`body` 是该层的压缩正文（必填），写清「用户说了什么 / 结论与决定 / 产出与参数 / 下一步」，能独立阅读。
+3. **extra_requirements**（可选参数）：用户这次的额外保留要求，追加在官方规范之后，不改官方格式骨架。不传就完全按官方规范压缩。
 
 ## 设计
 
@@ -21,7 +31,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `compress_context` | `through_floor:int` 必填、`overview:string` 必填、`floor_notes:array` 必填 | 写一份新修订。`floor_notes` 每项 `{floor, about, key}`，必须覆盖 1..through_floor 的每一层，缺层会报错并列出缺号。楼层号按上下文口径（最近一条官方摘要之后从 1 数）；`through_floor` 必须小于当前上下文楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数、`anchor_text`。 |
+| `compress_context` | `through_floor:int` 必填；`overview:string`、`floor_notes:array`、`extra_requirements:string` 可选 | 两步式。① 只传 `through_floor` → 不写入，返回压缩规范 `guide` 和第 1..through_floor 层清单；② 带上 `overview` + `floor_notes` 再调 → 写入新修订。`floor_notes` 每项 `{floor, about, key, body}`，必须覆盖 1..through_floor 且 `body` 非空，缺层或缺正文会报错。楼层号按上下文口径（最近一条官方摘要之后从 1 数）；`through_floor` 必须小于当前上下文楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数、`anchor_text`。 |
 | `undo_compression` | `steps:int` 可选（默认 1） | 从末尾弹出 steps 条修订。steps 大于现有数量则全部弹出并在 message 里说明。返回剩余修订数、当前生效 rev 和压缩范围。 |
 | `extract_floors` | `from_floor:int` 必填、`to_floor:int` 必填、`scope:string` 可选（默认 `context`，可选 `all`） | 从数据库按楼层号提取原文：用户原文 + 后续 assistant 文本 + 工具调用名与参数 + 工具结果文本，不截断。**结果会进入模型上下文**；其中的常见凭据形态（`sk-…`、`Bearer …`、`api_key: …` 等）会被替换为 `[REDACTED]`。`scope=context` 按上下文口径编号（官方摘要之后从 1 起），`scope=all` 按数据库全部楼层编号。返回 `complete` 与 `note` 标记是否完整读取。 |
 | `compression_status` | 无 | 返回 revisions 列表（rev、through_floor、created_at、overview 前 80 字、anchor_text）、生效 rev、上下文楼层数 `total_floors`、官方摘要之前的楼层数 `before_floors`、数据库总楼层数 `db_total_floors`、`anchor_floor_in_db`，以及 `complete`/`read_error` 完整性标记。 |
@@ -69,6 +79,10 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 楼层索引：
 - 第 1 层：{about}｜{key}
 ...
+楼层正文：
+### 第 1 层 · {about}
+{body}
+...
 （第 1–{N} 层原文已移出上下文；需要原文可调用 extract_floors 按楼层提取）
 ```
 
@@ -114,12 +128,13 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.1.3.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.0.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`
 - `packages/context_compressor.js`
 - `shared/state.js`
+- `shared/guide.js`
 - `README.md`
 
 语法检查：
@@ -128,10 +143,12 @@ python3 build.py
 node --check main.js
 node --check packages/context_compressor.js
 node --check shared/state.js
+node --check shared/guide.js
 ```
 
 ## 已验证（Operit2 真机）
 
+- v0.2.0（本地 node 单测）：第一步只返回 guide 不写入；缺 body 报错；写 rev 渲染出「楼层索引 + 楼层正文」；status / undo 正常。
 - 工具：`compress_context`（含缺层校验）、`undo_compression`、`extract_floors`、`compression_status` 全部通过。
 - 钩子：日志确认收到 `before_finalize_prompt` 与 `before_send_to_model` 两个 stage，只有后者被处理。
 - 端到端（一次性测试会话）：写入 rev 1 → 下一轮 `turns 3 -> 2`；再发一轮 `turns 5 -> 4`（摘要不叠加）；撤销后再发一轮无替换，原文恢复。
