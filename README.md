@@ -3,7 +3,7 @@
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
 - 包 ID：`com.viya.context_compressor`
-- 版本：`0.2.0`，`api_version: 2.0.1`
+- 版本：`0.2.1`，`api_version: 2.0.1`
 - 入口：`main.js`（main 上下文，注册钩子）+ `packages/context_compressor.js`（sandbox 上下文，4 个工具）
 - 共享模块：`shared/state.js`、`shared/guide.js`（main 与 sandbox 共用；guide.js 放压缩规范）
 
@@ -148,6 +148,9 @@ node --check shared/guide.js
 
 ## 已验证（Operit2 真机）
 
+- v0.2.1（本地 node 单测）：默认 text 不含工具结果；include=all + tool_preview=30 截断并标注；tool_preview=0 只留工具名；keyword 命中/未命中；save=true 写 retrieval/ 文件；max_chars 截断；非法 include 报错。
+- v0.2.1 真机：`extract_floors` 默认 text 返回 2439 字（第 1 层）；`keyword` 命中 8 行带行号、未命中给提示；`save=true` 写 `retrieval/floors-<chat>-<lo>-<hi>-<ts>.txt` 并返回路径。
+- **实测发现**：宿主 `getMessagesRange/getMessages` 返回的消息已被清掉工具调用、工具结果和状态 XML（官方文档如此写），所以 `include=tools|all` 目前取不到工具内容——`tool_preview` 是预留，不是当前主要限制手段；真正起作用的是 `include=text` 默认、`keyword`、`max_chars`、`save`。
 - v0.2.0（本地 node 单测）：第一步只返回 guide 不写入；缺 body 报错；写 rev 渲染出「楼层索引 + 楼层正文」；status / undo 正常。
 - 工具：`compress_context`（含缺层校验）、`undo_compression`、`extract_floors`、`compression_status` 全部通过。
 - 钩子：日志确认收到 `before_finalize_prompt` 与 `before_send_to_model` 两个 stage，只有后者被处理。

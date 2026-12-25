@@ -66,8 +66,8 @@
         {
             "name": "extract_floors",
             "description": {
-                "zh": "从数据库按楼层号提取原文（用户消息 + 助手文本 + 工具调用与结果），不截断，用于恢复被压缩掉的内容。结果会进入模型上下文；其中的密钥、令牌等凭据会被替换为 [REDACTED]。只作用于当前会话。默认按上下文口径编号（官方摘要之后从 1 起）；scope=all 时按数据库全部楼层编号。",
-                "en": "Extract original text of floors by number from the database (user message + assistant text + tool calls and results), untruncated, to recover compressed content. The result enters the model context; credentials such as keys and tokens are replaced with [REDACTED]. Only affects the current chat. Numbered in context scope by default (from 1 after the latest official summary); scope=all numbers every floor in the database."
+                "zh": "从数据库按楼层号召回原文。默认只返回正文（用户消息 + 助手文本），不含工具调用与结果——因为一层里的工具结果动辄十几万字，整段塞进上下文会直接撑爆。需要工具内容时用 include=tools 或 all，并用 tool_preview 限制每条结果的长度；需要定位具体内容时用 keyword 只返回命中的行；确实要全文时用 save=true 把全文写到文件，返回路径，再用 grep/read 去查。结果进入模型上下文；密钥、令牌等凭据会被替换为 [REDACTED]。只作用于当前会话。默认按上下文口径编号（官方摘要之后从 1 起）；scope=all 时按数据库全部楼层编号。",
+                "en": "Recall original text of floors by number from the database. By default returns text only (user message + assistant text) without tool calls/results — a single floor's tool results can run to 100k+ chars and would blow up the context. Use include=tools or all with tool_preview to cap each tool result; use keyword to return only matching lines; use save=true to write the full text to a file and return its path for grep/read. The result enters the model context; credentials are replaced with [REDACTED]. Only affects the current chat. Numbered in context scope by default (from 1 after the latest official summary); scope=all numbers every floor in the database."
             },
             "parameters": [
                 {
@@ -86,6 +86,36 @@
                     "name": "scope",
                     "description": {"zh": "楼层口径：context（默认，最近一条官方摘要之后，编号从 1 起）或 all（数据库全部楼层，含官方摘要之前已移出上下文的楼层）", "en": "Floor scope: context (default, after the latest official summary, numbered from 1) or all (every floor in the database, including floors before the official summary)"},
                     "type": "string",
+                    "required": false
+                },
+                {
+                    "name": "include",
+                    "description": {"zh": "包含内容：text（默认，只用户/助手正文）、tools（只要工具调用与结果）、all（全部）", "en": "Content to include: text (default, user/assistant text only), tools (tool calls and results only), all (everything)"},
+                    "type": "string",
+                    "required": false
+                },
+                {
+                    "name": "tool_preview",
+                    "description": {"zh": "每条工具结果保留的字数（默认 300，0 = 只留工具名，-1 = 全量）。仅在 include=tools 或 all 时生效", "en": "Chars kept per tool result (default 300; 0 = tool name only; -1 = full). Only used with include=tools or all"},
+                    "type": "integer",
+                    "required": false
+                },
+                {
+                    "name": "keyword",
+                    "description": {"zh": "只返回包含该关键词的行（不区分大小写），并给出行号；未命中会明确说明", "en": "Return only lines containing this keyword (case-insensitive) with line numbers; says so when nothing matches"},
+                    "type": "string",
+                    "required": false
+                },
+                {
+                    "name": "save",
+                    "description": {"zh": "true 时把完整召回文本写入插件目录下的 retrieval/ 文件，返回 path（可用 grep/read 查询），响应里不再内联全文", "en": "When true, writes the full recalled text to a file under retrieval/ in the plugin dir and returns its path (for grep/read) instead of inlining it"},
+                    "type": "boolean",
+                    "required": false
+                },
+                {
+                    "name": "max_chars",
+                    "description": {"zh": "内联正文的最大字数（默认 12000，超出会截断并提示改用 keyword 或 save）", "en": "Max chars to inline (default 12000; longer content is truncated with a hint to use keyword or save)"},
+                    "type": "integer",
                     "required": false
                 }
             ]
@@ -461,7 +491,9 @@ function undo_compression(params) {
 
 /* ---------- 3. extract_floors ---------- */
 
-function renderMessage(m) {
+function renderMessage(m, opt) {
+  const include = (opt && opt.include) || "text";
+  const toolPreview = opt && typeof opt.toolPreview === "number" ? opt.toolPreview : 300;
   const parts = [];
   const sender = String(m.sender == null ? "" : m.sender);
   const role = senderIsUser(sender) ? "用户" : (sender || "其他");
@@ -476,20 +508,29 @@ function renderMessage(m) {
       const content = pt.content == null ? "" : String(pt.content);
       if (!content && !pt.toolName) continue;
       if (kind === "tool_call") {
-        parts.push("工具调用 " + (pt.toolName || "") + ": " + content);
+        if (include === "tools" || include === "all") {
+          parts.push("工具调用 " + (pt.toolName || "") + (content ? ": " + content : ""));
+        }
       } else if (kind === "tool_result") {
-        parts.push("工具结果 " + (pt.toolName || "") + ": " + content);
+        if (include === "tools" || include === "all") {
+          let body = content;
+          if (toolPreview === 0) body = "";
+          else if (toolPreview > 0 && body.length > toolPreview) {
+            body = body.slice(0, toolPreview) + "…（截断，共 " + content.length + " 字）";
+          }
+          parts.push("工具结果 " + (pt.toolName || "") + (body ? ": " + body : "（已省略）"));
+        }
       } else if (kind === "thinking") {
         continue;
       } else {
-        parts.push(content);
+        if (include === "text" || include === "all") parts.push(content);
       }
     }
     joined = parts.join("\n");
   }
   // 正文若没被 parts 覆盖，一律补上（不按长度比较，避免正文较短时被漏掉）
   const base = m.content == null ? "" : String(m.content);
-  if (base.trim() && joined.indexOf(base.trim()) < 0) {
+  if ((include === "text" || include === "all") && base.trim() && joined.indexOf(base.trim()) < 0) {
     parts.push(base);
   }
   return redactSecrets(parts.join("\n"));
@@ -507,6 +548,27 @@ async function doExtract(p) {
   let scope = p.scope == null ? "" : String(p.scope).trim().toLowerCase();
   if (!scope) scope = "context";
   if (scope !== "context" && scope !== "all") return fail("scope 只能是 context 或 all");
+
+  let include = p.include == null ? "" : String(p.include).trim().toLowerCase();
+  if (!include) include = "text";
+  if (include !== "text" && include !== "tools" && include !== "all") return fail("include 只能是 text / tools / all");
+
+  let toolPreview = 300;
+  if (p.tool_preview != null && String(p.tool_preview).trim() !== "") {
+    const tp = toInt(p.tool_preview);
+    if (!Number.isFinite(tp)) return fail("tool_preview 必须是整数（默认 300，0=只要工具名，-1=全量）");
+    toolPreview = tp;
+  }
+
+  const keyword = p.keyword == null ? "" : String(p.keyword).trim();
+  const save = p.save === true || String(p.save).toLowerCase() === "true";
+
+  let maxChars = 12000;
+  if (p.max_chars != null && String(p.max_chars).trim() !== "") {
+    const mc = toInt(p.max_chars);
+    if (!Number.isFinite(mc) || mc < 100) return fail("max_chars 必须是 >= 100 的整数");
+    maxChars = mc;
+  }
 
   let fetched;
   try {
@@ -534,11 +596,12 @@ async function doExtract(p) {
   const hi = Math.min(to, total);
   const lo = Math.max(1, from);
   const blocks = [];
+  const opt = { include: include, toolPreview: toolPreview };
   for (let f = lo; f <= hi; f++) {
     const fl = floors[f - 1];
     const lines = ["===== 第 " + f + " 层 ====="];
     for (let i = 0; i < fl.messages.length; i++) {
-      lines.push(renderMessage(fl.messages[i]));
+      lines.push(renderMessage(fl.messages[i], opt));
     }
     blocks.push(lines.join("\n"));
   }
@@ -550,10 +613,83 @@ async function doExtract(p) {
   }
   if (!fetched.complete) content += "\n\n（注意：消息未完整读取——" + fetched.note + "）";
 
+  const fullChars = content.length;
+  const fullLines = content.split("\n");
+
+  // keyword 过滤：只保留命中的行（带行号），命中的层标题也保留
+  let hitLines = null;
+  if (keyword) {
+    const kw = keyword.toLowerCase();
+    const picked = [];
+    let lastFloorHeader = "";
+    for (let i = 0; i < fullLines.length; i++) {
+      const line = fullLines[i];
+      if (line.indexOf("===== 第 ") === 0) {
+        lastFloorHeader = line;
+        continue;
+      }
+      if (line.toLowerCase().indexOf(kw) >= 0) {
+        if (lastFloorHeader) {
+          picked.push(lastFloorHeader);
+          lastFloorHeader = "";
+        }
+        picked.push("L" + (i + 1) + ": " + line);
+      }
+    }
+    hitLines = picked;
+  }
+
+  // save=true：把全文（或命中行）写到插件目录 retrieval/ 下
+  let savedPath = "";
+  if (save) {
+    try {
+      const dir = state.getStateDir();
+      if (!dir) throw new Error("无法确定插件配置目录");
+      const base = dir.replace(/\/+$/, "");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const suffix = keyword ? "-kw" : "";
+      const name = "floors-" + chatId.slice(0, 8) + "-" + lo + "-" + hi + suffix + "-" + stamp + ".txt";
+      const payload = keyword ? hitLines.join("\n") : content;
+      let target = base + "/retrieval/" + name;
+      try {
+        await Tools.Files.write(target, payload, false);
+      } catch (_) {
+        target = base + "/" + name;
+        await Tools.Files.write(target, payload, false);
+      }
+      savedPath = target;
+    } catch (e) {
+      return fail("写入召回文件失败: " + errText(e));
+    }
+  }
+
+  let inlineText;
+  let truncated = false;
+  if (keyword) {
+    if (!hitLines.length) {
+      inlineText = "（未命中关键词「" + keyword + "」，共 " + fullLines.length + " 行 / " + fullChars + " 字。可换关键词，或 save=true 导出全文后用 grep 查）";
+    } else {
+      inlineText = hitLines.join("\n");
+      if (inlineText.length > maxChars) {
+        inlineText = inlineText.slice(0, maxChars);
+        truncated = true;
+      }
+    }
+  } else {
+    inlineText = content;
+    if (inlineText.length > maxChars) {
+      inlineText = inlineText.slice(0, maxChars) + "\n\n…（已截断，全文 " + fullChars + " 字。用 keyword 定位，或 save=true 导出全文后用 grep/read 查）";
+      truncated = true;
+    }
+  }
+
   return {
     success: true,
     chat_id: chatId,
     scope: scope,
+    include: include,
+    tool_preview: toolPreview,
+    keyword: keyword || null,
     total_floors: total,
     before_floors: scope === "context" ? skipped : 0,
     db_total_floors: allFloors.length,
@@ -563,7 +699,12 @@ async function doExtract(p) {
     message_count: messages.length,
     complete: fetched.complete,
     note: fetched.note,
-    content: content
+    total_chars: fullChars,
+    total_lines: fullLines.length,
+    keyword_hits: keyword ? hitLines.length : null,
+    truncated: truncated,
+    saved_path: savedPath,
+    content: inlineText
   };
 }
 
