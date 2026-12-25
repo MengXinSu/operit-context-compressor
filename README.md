@@ -1,4 +1,4 @@
-# context-compressor · 上下文压缩
+# context-compressor · 自主压缩工具
 
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
