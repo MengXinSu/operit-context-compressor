@@ -2,6 +2,10 @@
 dist/
 *.toolpkg
 
+# 本地交接文档
+HANDOFF.md
+HANDOFF-*.md
+
 # 临时文件
 *.tmp
 *.log

@@ -108,7 +108,7 @@
                 },
                 {
                     "name": "save",
-                    "description": {"zh": "true 时把完整召回文本写入插件目录下的 retrieval/ 文件，返回 path（可用 grep/read 查询），响应里不再内联全文", "en": "When true, writes the full recalled text to a file under retrieval/ in the plugin dir and returns its path (for grep/read) instead of inlining it"},
+                    "description": {"zh": "true 时把召回文本写入插件目录下的 retrieval/ 文件，返回 saved_path（可用 grep/read 查询）；内联部分仍按 max_chars 截断", "en": "When true, writes the recalled text to a file under retrieval/ in the plugin dir and returns saved_path (for grep/read); the inline part is still capped by max_chars"},
                     "type": "boolean",
                     "required": false
                 },
@@ -447,10 +447,8 @@ async function doCompress(p) {
       savedTextPath: ""
     };
     rev.rendered = state.renderSummary(rev);
-    revs.push(rev);
-    await state.writeState(st);
 
-    // 自动保存本次压缩的楼层正文 + 懒清理超过 14 天的旧文件
+    // 先把本次压缩的楼层正文写盘，再把路径连同修订一次性写进状态（只写一次状态，避免中途崩溃时路径丢失）
     let savedTextPath = "";
     let cleaned = 0;
     try {
@@ -458,10 +456,12 @@ async function doCompress(p) {
       if (dir && floorsText) {
         savedTextPath = await retrieval.saveCompressedText(dir, chatId, rev, floorsText);
         rev.savedTextPath = savedTextPath;
-        await state.writeState(st);
       }
       if (dir) cleaned = await retrieval.cleanupOld(dir);
     } catch (_) {}
+
+    revs.push(rev);
+    await state.writeState(st);
 
     return {
       success: true,
