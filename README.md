@@ -3,7 +3,7 @@
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
 - 包 ID：`com.viya.context_compressor`
-- 版本：`0.2.6`，`api_version: 2.0.1`
+- 版本：`0.2.7`，`api_version: 2.0.1`
 - 入口：`main.js`（main 上下文，注册钩子）+ `packages/context_compressor.js`（sandbox 上下文，4 个工具）
 - 共享模块：`shared/state.js`、`shared/guide.js`（压缩规范）、`shared/retrieval.js`（保存/清理）
 
@@ -136,7 +136,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.6.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.7.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`
@@ -159,6 +159,7 @@ node --check shared/retrieval.js
 
 ## 已验证（Operit2 真机）
 
+- v0.2.7：官方摘要接管上下文后，钩子把对不上的旧修订标为失效（`stale=true` + `staleReason`/`staleAt`），不再反复尝试；`compression_status` 增加 `active_stale` / `active_stale_reason` 与每条修订的 `stale*` 字段。
 - v0.2.6：修分页——宿主过滤 summary 后一页可能不满 100 条，不能据此当作读完；改为一直翻到空页（原来会被提前截断，只看到前 100 条原始消息）。
 - v0.2.5：修复宿主 getMessagesRange 过滤 sender=summary 导致工具侧看不到官方摘要、上下文起点算错的问题（改用钩子记录的 context.json 锚点在数据库楼层里反查第 1 层）；钩子放弃替换时写 debug.log（skip reason=...）。
 - v0.2.4：新增插件 logo（resources/logo.svg，manifest.logo=package_logo）。

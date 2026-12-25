@@ -823,7 +823,10 @@ async function doStatus(p) {
       created_at: r.createdAt,
       overview_preview: redactSecrets(String(r.overview || "").slice(0, 80)),
       anchor_text: r.anchorText || "",
-      saved_text_path: r.savedTextPath || ""
+      saved_text_path: r.savedTextPath || "",
+      stale: r.stale === true,
+      stale_reason: r.staleReason || "",
+      stale_at: r.staleAt || null
     });
   }
 
@@ -832,6 +835,8 @@ async function doStatus(p) {
     chat_id: chatId,
     active_rev: active ? active.rev : null,
     active_through_floor: active ? active.throughFloor : 0,
+    active_stale: active ? active.stale === true : false,
+    active_stale_reason: active && active.stale ? (active.staleReason || "") : "",
     total_floors: totalFloors,
     before_floors: beforeFloors,
     db_total_floors: dbTotalFloors,

@@ -26,8 +26,7 @@ function measureAnchor(history) {
 }
 
 /** 把上下文锚点写进 context.json（只在变化时写；失败不影响发送） */
-async function rememberAnchor(chatId, history) {
-  try {
+async function rememberAnchor(chatId, history) {  try {
     const anchorText = measureAnchor(history);
     if (!anchorText) return;
     const ctx = await state.readContextState();
@@ -37,6 +36,29 @@ async function rememberAnchor(chatId, history) {
     await state.writeContextState(ctx);
   } catch (e) {
     await safeLog("anchor record error: " + state.errText(e));
+  }
+}
+
+/** 把某条修订标成失效（官方摘要接管上下文后，旧修订的楼层号对不上了） */
+async function markStale(chatId, revNo, reason) {
+  try {
+    await state.withStateLock(async function () {
+      const st = await state.readState();
+      const chat = st.chats && st.chats[chatId];
+      if (!chat || !Array.isArray(chat.revisions)) return;
+      let hit = null;
+      for (let i = 0; i < chat.revisions.length; i++) {
+        const r = chat.revisions[i];
+        if (r && r.rev === revNo) { hit = r; break; }
+      }
+      if (!hit || hit.stale) return;
+      hit.stale = true;
+      hit.staleReason = reason;
+      hit.staleAt = Date.now();
+      await state.writeState(st);
+    });
+  } catch (e) {
+    await safeLog("mark stale error: " + state.errText(e));
   }
 }
 
@@ -64,11 +86,19 @@ async function onPromptFinalize(event) {
     }
     const rev = chat.revisions[chat.revisions.length - 1];
 
+    // 已经标记失效（例如官方摘要接管了上下文）的修订不再反复尝试
+    if (rev.stale) return null;
+
     const next = state.applyCompression(history, rev);
     if (!next) {
+      const reason = state.diagnoseSkip(history, rev);
       try {
-        await safeLog("skip chat=" + chatId + " rev=" + rev.rev + " through=" + rev.throughFloor + " reason=" + state.diagnoseSkip(history, rev));
+        await safeLog("skip chat=" + chatId + " rev=" + rev.rev + " through=" + rev.throughFloor + " reason=" + reason);
       } catch (_) {}
+      // 楼层起点变了（官方摘要接管、或历史被裁剪）：把这条修订标成失效，状态里一眼可见
+      if (state.isStaleReason(reason)) {
+        await markStale(chatId, rev.rev, reason);
+      }
       return null;
     }
 

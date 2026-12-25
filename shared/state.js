@@ -268,8 +268,13 @@ function notesCoverRange(rev) {
   return true;
 }
 
-/** 说明 applyCompression 为什么会放弃替换（给 debug.log 用，不参与逻辑） */
-function diagnoseSkip(history, rev) {
+/** 这些跳过原因说明楼层起点变了（官方摘要接管/历史被裁剪），修订已失效 */
+function isStaleReason(reason) {
+  const r = String(reason == null ? "" : reason);
+  return r.indexOf("anchor-mismatch") === 0 || r.indexOf("limit>=floors") === 0 || r.indexOf("offset>=through") === 0;
+}
+
+/** 说明 applyCompression 为什么会放弃替换（给 debug.log 用，不参与逻辑） */function diagnoseSkip(history, rev) {
   if (!rev) return "no-rev";
   if (!notesCoverRange(rev)) return "notes-range";
   const parsed = splitFloors(history);
@@ -433,6 +438,7 @@ module.exports = {
   makeSummaryTurn: makeSummaryTurn,
   applyCompression: applyCompression,
   diagnoseSkip: diagnoseSkip,
+  isStaleReason: isStaleReason,
   resolveChatId: resolveChatId,
   normalizeFloorNotes: normalizeFloorNotes,
   errText: errText
