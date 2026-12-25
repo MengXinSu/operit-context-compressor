@@ -3,8 +3,8 @@
     "name": "context_compressor",
     "api_version": "2.0.1",
     "display_name": {
-        "zh": "上下文压缩",
-        "en": "Context Compressor"
+        "zh": "自主压缩工具",
+        "en": "Autonomous Compressor"
     },
     "description": {
         "zh": "把较早的对话楼层压缩成一份结构化摘要，释放上下文。写摘要、撤销压缩、按楼层提取原文、查看压缩状态。",
