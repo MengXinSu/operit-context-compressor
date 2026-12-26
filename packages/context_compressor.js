@@ -66,8 +66,8 @@
         {
             "name": "extract_floors",
             "description": {
-                "zh": "从数据库按楼层号召回原文。默认只返回正文（用户消息 + 助手文本），不含工具调用与结果——因为一层里的工具结果动辄十几万字，整段塞进上下文会直接撑爆。需要工具内容时用 include=tools 或 all，并用 tool_preview 限制每条结果的长度；需要定位具体内容时用 keyword 只返回命中的行；确实要全文时用 save=true 把全文写到文件，返回路径，再用 grep/read 去查。结果进入模型上下文；密钥、令牌等凭据会被替换为 [REDACTED]。只作用于当前会话。默认按上下文口径编号（官方摘要之后从 1 起）；scope=all 时按数据库全部楼层编号。",
-                "en": "Recall original text of floors by number from the database. By default returns text only (user message + assistant text) without tool calls/results — a single floor's tool results can run to 100k+ chars and would blow up the context. Use include=tools or all with tool_preview to cap each tool result; use keyword to return only matching lines; use save=true to write the full text to a file and return its path for grep/read. The result enters the model context; credentials are replaced with [REDACTED]. Only affects the current chat. Numbered in context scope by default (from 1 after the latest official summary); scope=all numbers every floor in the database."
+                "zh": "从数据库按楼层号召回原文。默认只返回正文（用户消息 + 助手文本）——当前宿主接口只返回正文，工具调用与结果已由宿主清掉，include=tools/all 是预留给以后宿主开放时用的，现在取不到工具内容。可用 keyword 只返回命中的行；save=true 把全文写到 retrieval/ 文件并返回路径，再用 grep/read 去查。结果进入模型上下文；凭据过滤范围：PEM 私钥块、sk-…、ghp_/github_pat_/AKIA 令牌、Bearer、Basic 授权值、api_key/token/secret/password 等赋值，先脱敏再截断。只作用于当前会话。默认按上下文口径编号（官方摘要之后从 1 起）；scope=all 时按数据库全部楼层编号。读取不完整或没有上下文锚点时，按上下文口径会拒绝并提示改用 scope=all。",
+                "en": "Recall original text of floors by number from the database. By default returns text only (user message + assistant text) — the current host API returns text only; tool calls/results are stripped by the host, so include=tools/all is reserved for when the host exposes them. Use keyword to return only matching lines; use save=true to write the full text to a file and return its path for grep/read. The result enters the model context; redaction covers PEM private key blocks, sk-…, ghp_/github_pat_/AKIA tokens, Bearer and Basic credentials, and api_key/token/secret/password assignments, applied before truncation. Only affects the current chat. Numbered in context scope by default (from 1 after the latest official summary); scope=all numbers every floor in the database. When the read is incomplete or no context anchor is recorded, context scope refuses and suggests scope=all."
             },
             "parameters": [
                 {
@@ -175,12 +175,19 @@ function toInt(value) {
   return Number.isFinite(n) ? n : NaN;
 }
 
-/** 遮蔽常见凭据形态，避免把密钥回传给模型 */
+/** 遮蔽常见凭据形态，避免把密钥回传给模型（必须先脱敏再截断） */
 function redactSecrets(text) {
   let s = String(text == null ? "" : text);
+  // PEM 私钥块（含未闭合的 BEGIN 行）
+  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED PRIVATE KEY]");
+  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "[REDACTED PRIVATE KEY]");
   s = s.replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "sk-[REDACTED]");
+  s = s.replace(/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "gh_[REDACTED]");
+  s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "github_pat_[REDACTED]");
+  s = s.replace(/\bAKIA[0-9A-Z]{16}\b/g, "AKIA[REDACTED]");
   s = s.replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, "$1[REDACTED]");
-  s = s.replace(/((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\s*["']?\s*[:=]\s*["']?(?:Bearer\s+)?)([^\s"',;]{6,})/gi, "$1[REDACTED]");
+  s = s.replace(/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1[REDACTED]");
+  s = s.replace(/((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\s*["']?\s*[:=]\s*["']?(?:Bearer\s+|Basic\s+)?)([^\s"',;]{6,})/gi, "$1[REDACTED]");
   return s;
 }
 
@@ -226,7 +233,13 @@ async function fetchAllMessages(chatId) {
       note = "第 " + (page + 1) + " 页读取失败，结果不完整: " + errText(e);
       break;
     }
-    const msgs = res && Array.isArray(res.messages) ? res.messages : [];
+    // 返回结构异常（没有 messages 数组）不能当作「读完了」，要标成不完整
+    if (!res || !Array.isArray(res.messages)) {
+      complete = false;
+      note = "第 " + (page + 1) + " 页返回结构异常（缺少 messages 数组），结果可能不完整";
+      break;
+    }
+    const msgs = res.messages;
     if (!msgs.length) break;
     // 宿主会过滤掉 sender=summary 的消息（buildChatMessagesResult），
     // 所以一页返回的条数可能小于请求的区间长度，不能拿「不满一页」当作读完了。
@@ -358,12 +371,17 @@ async function doCompress(p) {
     let totalFloors = null;
     let contextSource = "none";
     let fetchedNote = "";
+    let readComplete = true;
     try {
       const fetched = await fetchAllMessages(chatId);
       fetchedNote = fetched.note || "";
+      readComplete = fetched.complete;
       const m = measureContext(fetched.messages, await contextAnchorFor(chatId));
       totalFloors = m.total;
       contextSource = m.before > 0 ? "context" : "db";
+      if (fetched.complete && through >= m.total) {
+        return fail("through_floor 必须小于当前上下文的楼层数（共 " + m.total + " 层，最后一层是当前轮，不能压缩）");
+      }
       const all = groupFloors(fetched.messages, 0);
       const skipped = Math.max(0, m.anchorFloor - 1);
       const ctxFloors = all.slice(skipped);
@@ -371,6 +389,7 @@ async function doCompress(p) {
       for (let f = 1; f <= hi; f++) {
         const fl = ctxFloors[f - 1];
         const first = fl.messages[0] || {};
+        // 先对完整内容脱敏，再截断预览
         const preview = redactSecrets(String(first.content == null ? "" : first.content).replace(/\s+/g, " ").trim()).slice(0, 120);
         floorsList.push({
           floor: f,
@@ -380,9 +399,7 @@ async function doCompress(p) {
       }
     } catch (e) {
       fetchedNote = errText(e);
-    }
-    if (totalFloors != null && through >= totalFloors) {
-      return fail("through_floor 必须小于当前上下文的楼层数（共 " + totalFloors + " 层，最后一层是当前轮，不能压缩）");
+      readComplete = false;
     }
     return {
       success: true,
@@ -390,11 +407,13 @@ async function doCompress(p) {
       written: false,
       through_floor: through,
       total_floors: totalFloors,
+      read_complete: readComplete,
       context_source: contextSource,
       floors: floorsList,
       note: fetchedNote,
       guide: guide.buildGuide(p.extra_requirements),
-      message: "第一步：未写入。按 guide 写好 overview 和 floor_notes（每层含 floor/about/key/body），再带上这两个参数调一次 compress_context 才会写入。"
+      message: (readComplete ? "" : "（注意：消息未完整读取，楼层数可能不准；第二步会重新校验，不完整时拒绝写入）") +
+        "第一步：未写入。按 guide 写好 overview 和 floor_notes（每层含 floor/about/key/body），再带上这两个参数调一次 compress_context 才会写入。"
     };
   }
 
@@ -403,6 +422,22 @@ async function doCompress(p) {
 
   const notes = state.normalizeFloorNotes(p.floor_notes);
   if (!notes) return fail("floor_notes 必须是数组，元素形如 {floor, about, key, body}");
+
+  // 先核对楼层上限，再遍历笔记（避免超大的 through_floor 空转占用运行时）
+  const fetched = await fetchAllMessages(chatId);
+  if (!fetched.complete) {
+    return fail("读取会话消息不完整，已停止写入：" + (fetched.note || "分页未读完"));
+  }
+  const measured = measureContext(fetched.messages, await contextAnchorFor(chatId));
+  const totalFloors = measured.total;
+  const anchorText = measured.anchorText;
+  const contextSource = measured.before > 0 ? "context" : "db";
+  if (!anchorText) {
+    return fail("无法确认上下文起点（第 1 层用户消息为空），已停止写入");
+  }
+  if (through >= totalFloors) {
+    return fail("through_floor 必须小于当前上下文的楼层数（共 " + totalFloors + " 层，最后一层是当前轮，不能压缩）");
+  }
 
   const byFloor = {};
   for (let i = 0; i < notes.length; i++) byFloor[notes[i].floor] = notes[i];
@@ -421,39 +456,25 @@ async function doCompress(p) {
     return fail("floor_notes 缺少压缩正文 body 的楼层: " + emptyBody.join(", ") + "（每层都要有 body，不能只给 about/key）");
   }
 
-  // 上下文楼层数（钩子记录的口径）：最后一层是当前轮，不允许一起压掉
-  let totalFloors = null;
-  let anchorText = "";
-  let contextSource = "none";
+  // 第 1..through 层正文（压缩时自动落盘）+ 每层指纹（钩子据此逐层核对是否还是原来那层）
   let floorsText = "";
-  try {
-    const fetched = await fetchAllMessages(chatId);
-    if (fetched.complete) {
-      const m = measureContext(fetched.messages, await contextAnchorFor(chatId));
-      totalFloors = m.total;
-      anchorText = m.anchorText;
-      contextSource = m.before > 0 ? "context" : "db";
-      // 顺带把第 1..through 层正文拼出来，压缩时自动落盘（供 grep/read）
-      try {
-        const all = groupFloors(fetched.messages, 0);
-        const skipped = Math.max(0, m.anchorFloor - 1);
-        const ctxFloors = all.slice(skipped);
-        const hi = Math.min(through, ctxFloors.length);
-        const blocks = [];
-        for (let f = 1; f <= hi; f++) {
-          const fl = ctxFloors[f - 1];
-          const lines = ["===== 第 " + f + " 层 ====="];
-          for (let i = 0; i < fl.messages.length; i++) {
-            lines.push(renderMessage(fl.messages[i], { include: "text" }));
-          }
-          blocks.push(lines.join("\n"));
-        }
-        floorsText = blocks.join("\n\n");
-      } catch (_) {}
+  const floorSig = [];
+  {
+    const all = groupFloors(fetched.messages, 0);
+    const skipped = Math.max(0, measured.anchorFloor - 1);
+    const ctxFloors = all.slice(skipped);
+    const blocks = [];
+    for (let f = 1; f <= through; f++) {
+      const fl = ctxFloors[f - 1];
+      if (!fl) return fail("第 " + f + " 层不存在，已停止写入");
+      floorSig.push(state.floorFingerprint({ turns: fl.messages }));
+      const lines = ["===== 第 " + f + " 层 ====="];
+      for (let i = 0; i < fl.messages.length; i++) {
+        lines.push(renderMessage(fl.messages[i], { include: "text" }));
+      }
+      blocks.push(lines.join("\n"));
     }
-  } catch (_) {}
-  if (totalFloors != null && through >= totalFloors) {
-    return fail("through_floor 必须小于当前上下文的楼层数（共 " + totalFloors + " 层，最后一层是当前轮，不能压缩）");
+    floorsText = blocks.join("\n\n");
   }
 
   const result = await state.withStateLock(async function () {
@@ -472,6 +493,7 @@ async function doCompress(p) {
       overview: overview,
       floorNotes: ordered,
       anchorText: anchorText,
+      floorSig: floorSig,
       rendered: "",
       savedTextPath: ""
     };
@@ -479,15 +501,29 @@ async function doCompress(p) {
 
     // 先把本次压缩的楼层正文写盘，再把路径连同修订一次性写进状态（只写一次状态，避免中途崩溃时路径丢失）
     let savedTextPath = "";
+    let savedError = "";
     let cleaned = 0;
+    let cleanupError = "";
     try {
       const dir = state.getStateDir();
       if (dir && floorsText) {
         savedTextPath = await retrieval.saveCompressedText(dir, chatId, rev, floorsText);
         rev.savedTextPath = savedTextPath;
       }
-      if (dir) cleaned = await retrieval.cleanupOld(dir);
-    } catch (_) {}
+    } catch (e) {
+      savedError = errText(e);
+    }
+    try {
+      const dir = state.getStateDir();
+      if (dir) {
+        const r = await retrieval.cleanupOld(dir);
+        cleaned = r.removed;
+        if (r.failed.length) cleanupError = "有 " + r.failed.length + " 个旧文件删除失败: " + r.failed.join(", ");
+        else if (r.error) cleanupError = r.error;
+      }
+    } catch (e) {
+      cleanupError = errText(e);
+    }
 
     revs.push(rev);
     await state.writeState(st);
@@ -498,10 +534,13 @@ async function doCompress(p) {
       through_floor: through,
       total_floors: totalFloors,
       context_source: contextSource,
-      anchor_text: anchorText,
+      anchor_fp: state.fp(anchorText),
       saved_text_path: savedTextPath,
+      saved_error: savedError,
       cleaned_files: cleaned,
-      message: "已写入压缩 rev " + rev.rev + "：第 1–" + through + " 层将在下一轮发送前替换为摘要。" + (savedTextPath ? "本次楼层正文已保存到 " + savedTextPath : ""),
+      cleanup_error: cleanupError,
+      message: "已写入压缩 rev " + rev.rev + "：第 1–" + through + " 层将在下一轮发送前替换为摘要。" +
+        (savedTextPath ? "本次楼层正文已保存到 " + savedTextPath : (savedError ? "楼层正文保存失败（" + savedError + "）" : "")),
       rendered: rev.rendered
     };
   });
@@ -535,10 +574,12 @@ async function doUndo(p) {
 
     // 撤销时顺手删掉对应修订保存的楼层正文文件（删了也能用 extract_floors 重新生成）
     let removedFiles = 0;
+    const removeFailures = [];
     for (let i = 0; i < popped.length; i++) {
       const r = popped[i];
       if (r && r.savedTextPath) {
         if (await retrieval.removeFile(r.savedTextPath)) removedFiles += 1;
+        else removeFailures.push(r.savedTextPath);
       }
     }
 
@@ -548,12 +589,14 @@ async function doUndo(p) {
       success: true,
       removed: removed,
       removed_files: removedFiles,
+      remove_failed: removeFailures,
       remaining: remaining,
       active_rev: active ? active.rev : null,
       active_through_floor: active ? active.throughFloor : 0,
-      message: removed < steps
+      message: (removed < steps
         ? "只有 " + before + " 条记录，已全部撤销（" + removed + " 条）。"
-        : "已撤销 " + removed + " 条。"
+        : "已撤销 " + removed + " 条。") +
+        (removeFailures.length ? "（有 " + removeFailures.length + " 个楼层正文文件删除失败，可稍后手动清理）" : "")
     };
   });
   return result;
@@ -602,10 +645,19 @@ function renderMessage(m, opt) {
     }
     joined = parts.join("\n");
   }
-  // 正文若没被 parts 覆盖，一律补上（不按长度比较，避免正文较短时被漏掉）
+  // 正文若没被 parts 覆盖，一律补上（按正文片段判断，不把角色标签纳入比较，避免短正文与标签重合时被漏掉）
   const base = m.content == null ? "" : String(m.content);
-  if ((include === "text" || include === "all") && base.trim() && joined.indexOf(base.trim()) < 0) {
-    parts.push(base);
+  if ((include === "text" || include === "all") && base.trim()) {
+    let already = false;
+    if (partList && partList.length) {
+      for (let i = 0; i < partList.length; i++) {
+        const pt = partList[i] || {};
+        if (String(pt.kind || "") === "tool_call" || String(pt.kind || "") === "tool_result" || String(pt.kind || "") === "thinking") continue;
+        const c = pt.content == null ? "" : String(pt.content);
+        if (c.trim() === base.trim()) { already = true; break; }
+      }
+    }
+    if (!already) parts.push(base);
   }
   return redactSecrets(parts.join("\n"));
 }
@@ -651,7 +703,14 @@ async function doExtract(p) {
     return fail("读取会话消息失败: " + errText(e));
   }
   const messages = fetched.messages;
-  const measured = measureContext(messages, await contextAnchorFor(chatId));
+  const ctxAnchor = await contextAnchorFor(chatId);
+  if (scope === "context" && !fetched.complete) {
+    return fail("读取会话消息不完整（" + (fetched.note || "分页未读完") + "），无法确认当前上下文起点，已停止按上下文口径召回；可用 scope=\"all\" 按数据库全部楼层提取。");
+  }
+  if (scope === "context" && !ctxAnchor) {
+    return fail("没有上下文锚点记录，无法确认当前上下文起点（宿主接口不返回官方摘要，判断不了是否有摘要接管）；请用 scope=\"all\" 按数据库全部楼层提取。");
+  }
+  const measured = measureContext(messages, ctxAnchor);
   const allFloors = groupFloors(messages, 0);
   let floors;
   let skipped = 0;
@@ -713,21 +772,14 @@ async function doExtract(p) {
     hitLines = picked;
   }
 
-  // save=true：把全文（或命中行）写到插件目录 retrieval/ 下
+  // save=true：把全文（或命中行）写到插件目录 retrieval/ 下（写入失败就报错，不再回退写到配置根目录）
   let savedPath = "";
   if (save) {
     try {
       const dir = state.getStateDir();
       if (!dir) throw new Error("无法确定插件配置目录");
       const payload = keyword ? hitLines.join("\n") : content;
-      try {
-        savedPath = await retrieval.saveRetrievedText(dir, chatId, lo, hi, keyword, payload);
-      } catch (_) {
-        const base = dir.replace(/\/+$/, "");
-        const name = "floors-" + chatId.slice(0, 8) + "-" + lo + "-" + hi + (keyword ? "-kw" : "") + "-" + retrieval.stampNow() + ".txt";
-        savedPath = base + "/" + name;
-        await Tools.Files.write(savedPath, payload, false);
-      }
+      savedPath = await retrieval.saveRetrievedText(dir, chatId, lo, hi, keyword, payload);
     } catch (e) {
       return fail("写入召回文件失败: " + errText(e));
     }
@@ -797,6 +849,7 @@ async function doStatus(p) {
   let beforeFloors = null;
   let dbTotalFloors = null;
   let anchorFloor = null;
+  let anchorFp = "";
   let contextSource = "none";
   let readError = null;
   let complete = null;
@@ -804,11 +857,13 @@ async function doStatus(p) {
     const fetched = await fetchAllMessages(chatId);
     complete = fetched.complete;
     if (!fetched.complete) readError = fetched.note;
-    const m = measureContext(fetched.messages, await contextAnchorFor(chatId));
+    const ctxAnchor = await contextAnchorFor(chatId);
+    const m = measureContext(fetched.messages, ctxAnchor);
     totalFloors = m.total;
     beforeFloors = m.before;
     dbTotalFloors = groupFloors(fetched.messages, 0).length;
     anchorFloor = m.anchorFloor;
+    anchorFp = state.fp(m.anchorText);
     contextSource = m.before > 0 ? "context" : "db";
   } catch (e) {
     readError = errText(e);
@@ -822,7 +877,8 @@ async function doStatus(p) {
       through_floor: r.throughFloor,
       created_at: r.createdAt,
       overview_preview: redactSecrets(String(r.overview || "").slice(0, 80)),
-      anchor_text: r.anchorText || "",
+      anchor_fp: state.fp(r.anchorText || ""),
+      has_floor_sig: Array.isArray(r.floorSig) && r.floorSig.length >= r.throughFloor,
       saved_text_path: r.savedTextPath || "",
       stale: r.stale === true,
       stale_reason: r.staleReason || "",
@@ -841,6 +897,7 @@ async function doStatus(p) {
     before_floors: beforeFloors,
     db_total_floors: dbTotalFloors,
     anchor_floor_in_db: anchorFloor,
+    anchor_fp: anchorFp,
     context_source: contextSource,
     complete: complete,
     read_error: readError,

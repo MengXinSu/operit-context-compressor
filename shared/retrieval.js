@@ -57,15 +57,18 @@ async function saveRetrievedText(stateDir, chatId, lo, hi, keyword, text) {
   return path;
 }
 
-/** 懒清理：删掉 retrieval/ 里超过 RETENTION_DAYS 天的文件。返回删掉的个数。 */
+/** 懒清理：删掉 retrieval/ 里超过 RETENTION_DAYS 天的文件。返回 {removed, failed, error}。 */
 async function cleanupOld(stateDir, nowMs) {
   let removed = 0;
+  const failed = [];
   const dir = retrievalDir(stateDir);
   let listed;
   try {
     listed = await Tools.Files.list(dir);
-  } catch (_) {
-    return 0; // 目录不存在或列举失败：没东西可清
+  } catch (e) {
+    const msg = e && e.message ? String(e.message) : String(e);
+    if (/not.?found|不存在|no such/i.test(msg)) return { removed: 0, failed: [], error: "" };
+    return { removed: 0, failed: [], error: msg };
   }
   const entries = listed && Array.isArray(listed.entries) ? listed.entries : [];
   const now = typeof nowMs === "number" ? nowMs : Date.now();
@@ -81,10 +84,12 @@ async function cleanupOld(stateDir, nowMs) {
       try {
         await Tools.Files.deleteFile(dir + "/" + name);
         removed += 1;
-      } catch (_) {}
+      } catch (_) {
+        failed.push(name);
+      }
     }
   }
-  return removed;
+  return { removed: removed, failed: failed, error: "" };
 }
 
 /** 删除单个文件（撤销压缩时用）；不存在或失败都静默 */

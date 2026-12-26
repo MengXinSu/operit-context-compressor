@@ -3,7 +3,7 @@
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
 - 包 ID：`com.viya.context_compressor`
-- 版本：`0.2.7`，`api_version: 2.0.1`
+- 版本：`0.3.0`，`api_version: 2.0.1`
 - 入口：`main.js`（main 上下文，注册钩子）+ `packages/context_compressor.js`（sandbox 上下文，4 个工具）
 - 共享模块：`shared/state.js`、`shared/guide.js`（压缩规范）、`shared/retrieval.js`（保存/清理）
 
@@ -31,10 +31,10 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `compress_context` | `through_floor:int` 必填；`overview:string`、`floor_notes:array`、`extra_requirements:string` 可选 | 两步式。① 只传 `through_floor` → 不写入，返回压缩规范 `guide` 和第 1..through_floor 层清单；② 带上 `overview` + `floor_notes` 再调 → 写入新修订，并把这次被压缩的楼层正文自动保存到 `retrieval/`（返回 `saved_text_path`），同时懒清理超过 14 天的旧文件（返回 `cleaned_files`）。`floor_notes` 每项 `{floor, about, key, body}`，必须覆盖 1..through_floor 且 `body` 非空，缺层或缺正文会报错。楼层号按上下文口径（最近一条官方摘要之后从 1 数）；`through_floor` 必须小于当前上下文楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数、`anchor_text`、`saved_text_path`。 |
+| `compress_context` | `through_floor:int` 必填；`overview:string`、`floor_notes:array`、`extra_requirements:string` 可选 | 两步式。① 只传 `through_floor` → 不写入，返回压缩规范 `guide` 和第 1..through_floor 层清单；② 带上 `overview` + `floor_notes` 再调 → 写入新修订，并把这次被压缩的楼层正文自动保存到 `retrieval/`（返回 `saved_text_path`），同时懒清理超过 14 天的旧文件（返回 `cleaned_files`）。`floor_notes` 每项 `{floor, about, key, body}`，必须覆盖 1..through_floor 且 `body` 非空，缺层或缺正文会报错。楼层号按上下文口径（最近一条官方摘要之后从 1 数）；`through_floor` 必须小于当前上下文楼层数（最后一层是当前轮，不允许一起压掉）。新 rev = 旧最大 rev + 1。返回渲染后的摘要文本、rev、压缩到的层数、`anchor_fp`（锚点指纹，不回传原文）、`saved_text_path`、`saved_error`、`cleaned_files`、`cleanup_error`。写入前先校验：读取不完整、锚点为空、楼层上限不对都直接报错不写入；并逐层记录楼层指纹 `floorSig`（钩子据此核对要替换的楼层）。 |
 | `undo_compression` | `steps:int` 可选（默认 1） | 从末尾弹出 steps 条修订，并删掉这些修订对应的楼层正文文件（返回 `removed_files`）。steps 大于现有数量则全部弹出并在 message 里说明。返回剩余修订数、当前生效 rev 和压缩范围。 |
 | `extract_floors` | `from_floor:int` 必填、`to_floor:int` 必填；`scope`、`include`、`tool_preview`、`keyword`、`save`、`max_chars` 可选 | 按楼层号召回原文。**默认 `include=text` 只返回正文**（用户消息 + 助手文本），不含工具调用/结果。`include=tools|all` 时用 `tool_preview`（默认 300 字，0=只要工具名，-1=全量）限制每条结果。`keyword` 只返回含关键词的行（带行号）。`save=true` 把召回文本写到 `retrieval/` 下的 txt 并返回 `saved_path`（供 grep/read）；内联部分仍受 `max_chars=12000` 限制，超出截断并提示。凭据会被替换为 `[REDACTED]`。`scope=context` 按上下文口径（官方摘要之后从 1 起），`scope=all` 按数据库全部楼层编号。返回 `total_chars`/`total_lines`/`keyword_hits`/`truncated`/`saved_path`。 |
-| `compression_status` | 无 | 返回 revisions 列表（rev、through_floor、created_at、overview 前 80 字、anchor_text）、生效 rev、上下文楼层数 `total_floors`、官方摘要之前的楼层数 `before_floors`、数据库总楼层数 `db_total_floors`、`anchor_floor_in_db`，以及 `complete`/`read_error` 完整性标记。 |
+| `compression_status` | 无 | 返回 revisions 列表（rev、through_floor、created_at、overview 前 80 字（先脱敏）、anchor_fp、has_floor_sig）、生效 rev、上下文楼层数 `total_floors`、官方摘要之前的楼层数 `before_floors`、数据库总楼层数 `db_total_floors`、`anchor_floor_in_db`，以及 `complete`/`read_error` 完整性标记。 |
 
 ### extract_floors 的取数与数楼层方式
 
@@ -136,7 +136,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.2.7.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.3.0.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`
@@ -159,6 +159,7 @@ node --check shared/retrieval.js
 
 ## 已验证（Operit2 真机）
 
+- v0.3.0：安全与健壮性修复（市场审核反馈）：工具返回值不再回传 `anchor_text`（改返回指纹）；脱敏补 PEM 私钥块 / Basic 授权值 / ghp_ / github_pat_ / AKIA，且先脱敏再截断；`compress_context` 先校验楼层上限再遍历笔记，读取不完整或锚点为空时拒绝写入，并记录每层指纹 `floorSig` 供钩子逐层核对顺序；分页返回缺 messages 数组时标 `complete=false`；`extract_floors` 在读取不完整或没有上下文锚点时拒绝按上下文口径召回；正文去重改为只比较正文片段；`save=true` 去掉目录外回退、失败直接报错；清理失败会写进返回值；undo 的删文件失败会列出来；工具说明注明当前宿主只提供正文。
 - v0.2.7：官方摘要接管上下文后，钩子把对不上的旧修订标为失效（`stale=true` + `staleReason`/`staleAt`），不再反复尝试；`compression_status` 增加 `active_stale` / `active_stale_reason` 与每条修订的 `stale*` 字段。
 - v0.2.6：修分页——宿主过滤 summary 后一页可能不满 100 条，不能据此当作读完；改为一直翻到空页（原来会被提前截断，只看到前 100 条原始消息）。
 - v0.2.5：修复宿主 getMessagesRange 过滤 sender=summary 导致工具侧看不到官方摘要、上下文起点算错的问题（改用钩子记录的 context.json 锚点在数据库楼层里反查第 1 层）；钩子放弃替换时写 debug.log（skip reason=...）。

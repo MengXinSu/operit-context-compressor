@@ -271,15 +271,36 @@ function notesCoverRange(rev) {
 /** 这些跳过原因说明楼层起点变了（官方摘要接管/历史被裁剪），修订已失效 */
 function isStaleReason(reason) {
   const r = String(reason == null ? "" : reason);
-  return r.indexOf("anchor-mismatch") === 0 || r.indexOf("limit>=floors") === 0 || r.indexOf("offset>=through") === 0;
+  return r.indexOf("anchor-mismatch") === 0 || r.indexOf("limit>=floors") === 0 ||
+    r.indexOf("offset>=through") === 0 || r.indexOf("floor-sig-mismatch") === 0 || r === "no-anchor";
 }
 
-/** 说明 applyCompression 为什么会放弃替换（给 debug.log 用，不参与逻辑） */function diagnoseSkip(history, rev) {
+/** 轻量指纹（FNV-1a 32 位）：用来比对楼层是否还是原来那一层，不回传原文 */
+function fp(text) {
+  const s = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h.toString(16);
+}
+
+/** 这一层首条用户消息的指纹 */
+function floorFingerprint(floor) {
+  const t = floor && floor.turns && floor.turns[0];
+  const c = t && typeof t.content === "string" ? t.content : "";
+  return fp(c);
+}
+
+/** 说明 applyCompression 为什么会放弃替换（给 debug.log 用，不参与逻辑） */
+function diagnoseSkip(history, rev) {
   if (!rev) return "no-rev";
   if (!notesCoverRange(rev)) return "notes-range";
   const parsed = splitFloors(history);
   if (parsed.offset >= rev.throughFloor) return "offset>=through(offset=" + parsed.offset + ")";
   if (parsed.floors.length === 0) return "no-floors";
+  if (!rev.anchorText) return "no-anchor";
   if (parsed.offset === 0 && rev.anchorText) {
     const firstTurn = parsed.floors[0] && parsed.floors[0].turns && parsed.floors[0].turns[0];
     const firstText = firstTurn && typeof firstTurn.content === "string" ? firstTurn.content.trim() : "";
@@ -289,7 +310,21 @@ function isStaleReason(reason) {
   }
   const limit = rev.throughFloor - parsed.offset;
   if (limit >= parsed.floors.length) return "limit>=floors(" + limit + ">=" + parsed.floors.length + ")";
+  const sigBad = sigMismatchAt(parsed, rev, limit);
+  if (sigBad >= 0) return "floor-sig-mismatch at floor " + (sigBad + 1);
   return "ok";
+}
+
+/** 逐个比对将要被替换的楼层指纹；返回第一个不符的楼层下标，全部相符返回 -1 */
+function sigMismatchAt(parsed, rev, limit) {
+  const sig = Array.isArray(rev.floorSig) ? rev.floorSig : null;
+  if (!sig || sig.length < rev.throughFloor) return -1; // 旧修订没有指纹，跳过这项
+  for (let i = 0; i < limit; i++) {
+    const expect = sig[parsed.offset + i];
+    const got = floorFingerprint(parsed.floors[i]);
+    if (expect && expect !== got) return i;
+  }
+  return -1;
 }
 
 /**
@@ -301,6 +336,7 @@ function applyCompression(history, rev) {
   if (!rev || typeof rev.throughFloor !== "number") return null;
   if (rev.throughFloor < 1) return null;
   if (!notesCoverRange(rev)) return null;
+  if (!rev.anchorText) return null;
 
   const parsed = splitFloors(history);
   if (parsed.offset >= rev.throughFloor) return null;
@@ -319,6 +355,8 @@ function applyCompression(history, rev) {
   const limit = rev.throughFloor - parsed.offset;
   // 最后一层是当前待发送的轮次，必须留一层；达到或超过说明编号对不上，放弃替换
   if (limit >= parsed.floors.length) return null;
+  // 逐层核对将被替换楼层的指纹与顺序，任何一层不符就保留原历史
+  if (sigMismatchAt(parsed, rev, limit) >= 0) return null;
 
   const kept = [];
   let removed = 0;
@@ -439,6 +477,8 @@ module.exports = {
   applyCompression: applyCompression,
   diagnoseSkip: diagnoseSkip,
   isStaleReason: isStaleReason,
+  fp: fp,
+  floorFingerprint: floorFingerprint,
   resolveChatId: resolveChatId,
   normalizeFloorNotes: normalizeFloorNotes,
   errText: errText
