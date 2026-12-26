@@ -15,24 +15,26 @@ function safeLog(msg) {
   } catch (_) {}
 }
 
-/** 取本次 history 第 1 层首条用户消息的开头（锚点） */
-function measureAnchor(history) {
+/** 取本次 history 第 1 层首条用户消息的锚点指纹（只存指纹，不存原文） */
+function measureAnchorFp(history) {
   const parsed = state.splitFloors(history);
   const floors = parsed.floors || [];
   if (!floors.length) return "";
   const first = floors[0].turns && floors[0].turns[0];
-  const c = first && typeof first.content === "string" ? first.content.trim() : "";
-  return c.slice(0, 60);
+  const c = first && typeof first.content === "string" ? first.content : "";
+  const fpv = state.anchorFpOf(c);
+  return fpv;
 }
 
-/** 把上下文锚点写进 context.json（只在变化时写；失败不影响发送） */
-async function rememberAnchor(chatId, history) {  try {
-    const anchorText = measureAnchor(history);
-    if (!anchorText) return;
+/** 把上下文锚点指纹写进 context.json（只在变化时写；失败不影响发送） */
+async function rememberAnchor(chatId, history) {
+  try {
+    const anchorFp = measureAnchorFp(history);
+    if (!anchorFp) return;
     const ctx = await state.readContextState();
     const prev = ctx.chats[chatId];
-    if (prev && prev.anchorText === anchorText) return;
-    ctx.chats[chatId] = { anchorText: anchorText, updatedAt: Date.now() };
+    if (prev && prev.anchorFp === anchorFp) return;
+    ctx.chats[chatId] = { anchorFp: anchorFp, updatedAt: Date.now() };
     await state.writeContextState(ctx);
   } catch (e) {
     await safeLog("anchor record error: " + state.errText(e));

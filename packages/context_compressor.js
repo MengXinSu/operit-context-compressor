@@ -185,9 +185,14 @@ function redactSecrets(text) {
   s = s.replace(/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "gh_[REDACTED]");
   s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "github_pat_[REDACTED]");
   s = s.replace(/\bAKIA[0-9A-Z]{16}\b/g, "AKIA[REDACTED]");
-  s = s.replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, "$1[REDACTED]");
-  s = s.replace(/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1[REDACTED]");
-  s = s.replace(/((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\s*["']?\s*[:=]\s*["']?(?:Bearer\s+|Basic\s+)?)([^\s"',;]{6,})/gi, "$1[REDACTED]");
+  s = s.replace(/(Bearer\s+)[A-Za-z0-9._\-]{4,}/gi, "$1[REDACTED]");
+  // Basic：带 Authorization 前缀的一律脱敏（含很短的授权值）；
+  // 没有前缀时只脱敏「看起来像凭据」的串（含数字/大写/+/=），避免误伤 "Basic information" 这类英文
+  s = s.replace(/((?:Authorization\s*[:=]\s*)?Basic\s+)([A-Za-z0-9+/=]{4,})/gi, function (m, p1, tok) {
+    if (!/authorization/i.test(p1) && /^[a-z]+$/.test(tok)) return m;
+    return p1 + "[REDACTED]";
+  });
+  s = s.replace(/((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\s*["']?\s*[:=]\s*["']?(?:Bearer\s+|Basic\s+)?)([^\s"',;]{1,})/gi, "$1[REDACTED]");
   return s;
 }
 
@@ -244,8 +249,17 @@ async function fetchAllMessages(chatId) {
     // 宿主会过滤掉 sender=summary 的消息（buildChatMessagesResult），
     // 所以一页返回的条数可能小于请求的区间长度，不能拿「不满一页」当作读完了。
     // 只要这一页还有数据就继续往后翻，直到空页。
-    const prev = all.length ? all[all.length - 1] : null;
-    if (prev && msgs.length === 1 && msgs[0].timestamp === prev.timestamp) break;
+    // 防死循环：用内容特征判断「这一页与已读部分完全重复」，而不是只看单条时间戳
+    //（不同消息时间戳相同/缺失时，单条时间戳比较会误判并丢消息）。
+    if (page > 0) {
+      const overlap = pageOverlapCount(all, msgs);
+      if (overlap >= msgs.length) {
+        // 整页都是已读过的内容：无法确认后面还有没有新消息，标成不完整
+        complete = false;
+        note = "第 " + (page + 1) + " 页与已读内容完全重复，无法确认是否读完";
+        break;
+      }
+    }
     for (let i = 0; i < msgs.length; i++) all.push(msgs[i]);
     if (page === MAX_PAGES - 1) {
       complete = false;
@@ -253,6 +267,27 @@ async function fetchAllMessages(chatId) {
     }
   }
   return { messages: all, complete: complete, note: note };
+}
+
+/** 这一页有多少条与已读末尾重叠（按内容特征逐条比对，不看单条时间戳） */
+function pageOverlapCount(all, msgs) {
+  const max = Math.min(all.length, msgs.length);
+  let n = 0;
+  for (let i = 0; i < max; i++) {
+    const a = all[all.length - max + i];
+    const b = msgs[i];
+    if (msgKey(a) !== msgKey(b)) break;
+    n += 1;
+  }
+  return n;
+}
+
+function msgKey(m) {
+  if (!m) return "?";
+  const sender = String(m.sender == null ? "" : m.sender);
+  const ts = m.timestamp == null ? "" : String(m.timestamp);
+  const c = String(m.content == null ? "" : m.content);
+  return sender + "|" + ts + "|" + c.length + "|" + state.fp(c);
 }
 
 /**
@@ -275,19 +310,21 @@ function groupFloors(messages, startIndex) {
 }
 
 /**
- * 在数据库楼层里找到锚点楼层（1 起）：第 1 层用户消息以 anchorText 开头的那一层。
- * 找不到返回 0。
+ * 在数据库楼层里找到锚点楼层（1 起）：第 1 层用户消息的锚点指纹匹配的那一层。
+ * 返回 { floor, count }：count = 命中数（>1 说明匹配不唯一，不能确定起点）。
  */
-function findAnchorFloor(messages, anchorText) {
-  const a = String(anchorText == null ? "" : anchorText).trim();
-  if (!a) return 0;
+function findAnchorFloors(messages, anchorFp) {
+  const a = String(anchorFp == null ? "" : anchorFp).trim();
+  if (!a) return { floor: 0, count: 0 };
   const floors = groupFloors(messages, 0);
+  const hits = [];
   for (let i = 0; i < floors.length; i++) {
     const first = floors[i].messages[0];
-    const c = first && first.content != null ? String(first.content).trim() : "";
-    if (c.indexOf(a) === 0) return i + 1;
+    const c = first && first.content != null ? String(first.content) : "";
+    if (state.anchorFpOf(c) === a) hits.push(i + 1);
   }
-  return 0;
+  if (!hits.length) return { floor: 0, count: 0 };
+  return { floor: hits[0], count: hits.length };
 }
 
 /** 官方摘要（sender=summary）：宿主上下文从这里开始 */
@@ -307,7 +344,10 @@ async function contextAnchorFor(chatId) {
   try {
     const ctx = await state.readContextState();
     const c = ctx && ctx.chats && ctx.chats[chatId];
-    return c && c.anchorText ? String(c.anchorText) : "";
+    if (!c) return "";
+    if (c.anchorFp) return String(c.anchorFp);
+    if (c.anchorText) return state.anchorFpOf(c.anchorText); // 旧版 context.json 兼容
+    return "";
   } catch (_) {
     return "";
   }
@@ -331,31 +371,35 @@ function measureContext(messages, ctxAnchor) {
   if (idx < 0) {
     const a = String(ctxAnchor == null ? "" : ctxAnchor).trim();
     if (a) {
-      const f = findAnchorFloor(messages, a);
-      if (f > 0) {
+      const hit = findAnchorFloors(messages, a);
+      if (hit.count === 1) {
+        const f = hit.floor;
         const first = all[f - 1] && all[f - 1].messages && all[f - 1].messages[0];
-        const c = first && first.content != null ? String(first.content).trim() : "";
-        return { total: dbFloors - (f - 1), before: f - 1, anchorFloor: f, anchorText: c.slice(0, 60), anchorKnown: true, anchorWhy: "" };
+        const c = first && first.content != null ? String(first.content) : "";
+        return { total: dbFloors - (f - 1), before: f - 1, anchorFloor: f, anchorFp: state.anchorFpOf(c), anchorKnown: true, anchorWhy: "" };
       }
-      // 有锚点记录但在数据库里找不到：不能当作「没有官方摘要」回退到第 1 层
+      // 找不到 或 匹配不唯一：不能当作「没有官方摘要」回退到第 1 层
       const c0 = all[0] && all[0].messages && all[0].messages[0];
-      const t0 = c0 && c0.content != null ? String(c0.content).trim() : "";
-      return { total: dbFloors, before: 0, anchorFloor: 1, anchorText: t0.slice(0, 60), anchorKnown: false, anchorWhy: "anchor-not-found" };
+      const t0 = c0 && c0.content != null ? String(c0.content) : "";
+      return { total: dbFloors, before: 0, anchorFloor: 1, anchorFp: state.anchorFpOf(t0), anchorKnown: false, anchorWhy: hit.count > 1 ? "anchor-ambiguous" : "anchor-not-found" };
     }
     const first = all[0] && all[0].messages && all[0].messages[0];
-    const c = first && first.content != null ? String(first.content).trim() : "";
-    return { total: dbFloors, before: 0, anchorFloor: 1, anchorText: c.slice(0, 60), anchorKnown: false, anchorWhy: "no-anchor" };
+    const c = first && first.content != null ? String(first.content) : "";
+    return { total: dbFloors, before: 0, anchorFloor: 1, anchorFp: state.anchorFpOf(c), anchorKnown: false, anchorWhy: "no-anchor" };
   }
   const after = messages.slice(idx + 1);
   const floors = groupFloors(after, 0);
   const before = dbFloors - floors.length;
   const first = floors[0] && floors[0].messages && floors[0].messages[0];
-  const c = first && first.content != null ? String(first.content).trim() : "";
-  return { total: floors.length, before: before, anchorFloor: before + 1, anchorText: c.slice(0, 60), anchorKnown: true, anchorWhy: "" };
+  const c = first && first.content != null ? String(first.content) : "";
+  return { total: floors.length, before: before, anchorFloor: before + 1, anchorFp: state.anchorFpOf(c), anchorKnown: true, anchorWhy: "" };
 }
 
 /** 上下文起点不确定时给调用方的统一说明 */
 function anchorUnknownText(m) {
+  if (m && m.anchorWhy === "anchor-ambiguous") {
+    return "钩子记录的上下文锚点在数据库里匹配到多个楼层（首条用户消息重复），无法确认上下文起点";
+  }
   if (m && m.anchorWhy === "anchor-not-found") {
     return "钩子记录的上下文锚点在数据库里找不到（历史被裁剪/重排，或官方摘要已接管），无法确认上下文起点";
   }
@@ -445,12 +489,12 @@ async function doCompress(p) {
   }
   const measured = measureContext(fetched.messages, await contextAnchorFor(chatId));
   const totalFloors = measured.total;
-  const anchorText = measured.anchorText;
+  const anchorFp = measured.anchorFp;
   const contextSource = measured.anchorKnown ? (measured.before > 0 ? "context" : "db") : "unknown";
   if (!measured.anchorKnown) {
     return fail(anchorUnknownText(measured) + "；已停止写入。可用 scope=all 的 extract_floors 查看数据库全部楼层。");
   }
-  if (!anchorText) {
+  if (!anchorFp) {
     return fail("无法确认上下文起点（第 1 层用户消息为空），已停止写入");
   }
   if (through >= totalFloors) {
@@ -474,18 +518,30 @@ async function doCompress(p) {
     return fail("floor_notes 缺少压缩正文 body 的楼层: " + emptyBody.join(", ") + "（每层都要有 body，不能只给 about/key）");
   }
 
-  // 第 1..through 层正文（压缩时自动落盘）+ 每层指纹（钩子据此逐层核对是否还是原来那层）
+  // 摘要与笔记先脱敏，再保存 / 返回 / 注入历史
+  const cleanOverview = redactSecrets(overview);
+  const cleanNotes = [];
+  for (let i = 0; i < ordered.length; i++) {
+    cleanNotes.push({
+      floor: ordered[i].floor,
+      about: redactSecrets(ordered[i].about),
+      key: redactSecrets(ordered[i].key),
+      body: redactSecrets(ordered[i].body)
+    });
+  }
+
+  // 第 1..through 层正文（压缩时自动落盘）+ 每层签名（钩子据此逐层核对是否还是原来那层）
   let floorsText = "";
   const floorSig = [];
   {
     const all = groupFloors(fetched.messages, 0);
     const skipped = Math.max(0, measured.anchorFloor - 1);
     const ctxFloors = all.slice(skipped);
+    floorSig.push.apply(floorSig, state.floorSigsOfMessages(ctxFloors).slice(0, through));
     const blocks = [];
     for (let f = 1; f <= through; f++) {
       const fl = ctxFloors[f - 1];
       if (!fl) return fail("第 " + f + " 层不存在，已停止写入");
-      floorSig.push(state.floorFingerprint({ turns: fl.messages }));
       const lines = ["===== 第 " + f + " 层 ====="];
       for (let i = 0; i < fl.messages.length; i++) {
         lines.push(renderMessage(fl.messages[i], { include: "text" }));
@@ -508,9 +564,9 @@ async function doCompress(p) {
       rev: maxRev + 1,
       createdAt: Date.now(),
       throughFloor: through,
-      overview: overview,
-      floorNotes: ordered,
-      anchorText: anchorText,
+      overview: cleanOverview,
+      floorNotes: cleanNotes,
+      anchorFp: anchorFp,
       floorSig: floorSig,
       rendered: "",
       savedTextPath: ""
@@ -552,7 +608,7 @@ async function doCompress(p) {
       through_floor: through,
       total_floors: totalFloors,
       context_source: contextSource,
-      anchor_fp: state.fp(anchorText),
+      anchor_fp: anchorFp,
       saved_text_path: savedTextPath,
       saved_error: savedError,
       cleaned_files: cleaned,
@@ -886,7 +942,7 @@ async function doStatus(p) {
     beforeFloors = m.before;
     dbTotalFloors = groupFloors(fetched.messages, 0).length;
     anchorFloor = m.anchorFloor;
-    anchorFp = state.fp(m.anchorText);
+    anchorFp = m.anchorFp;
     contextSource = m.anchorKnown ? (m.before > 0 ? "context" : "db") : "unknown";
     anchorKnown = m.anchorKnown;
     anchorWhy = m.anchorWhy;
@@ -902,7 +958,7 @@ async function doStatus(p) {
       through_floor: r.throughFloor,
       created_at: r.createdAt,
       overview_preview: redactSecrets(String(r.overview || "")).slice(0, 80),
-      anchor_fp: state.fp(r.anchorText || ""),
+      anchor_fp: state.revAnchorFp(r),
       has_floor_sig: Array.isArray(r.floorSig) && r.floorSig.length >= r.throughFloor,
       saved_text_path: r.savedTextPath || "",
       stale: r.stale === true,

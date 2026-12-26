@@ -3,7 +3,7 @@
 Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引的结构化摘要，发送前由钩子把被压缩的楼层替换成摘要；数据库里的原文不动，随时可撤销、可按楼层取回。
 
 - 包 ID：`com.viya.context_compressor`
-- 版本：`0.3.1`，`api_version: 2.0.1`
+- 版本：`0.4.0`，`api_version: 2.0.1`
 - 入口：`main.js`（main 上下文，注册钩子）+ `packages/context_compressor.js`（sandbox 上下文，4 个工具）
 - 共享模块：`shared/state.js`、`shared/guide.js`（压缩规范）、`shared/retrieval.js`（保存/清理）
 
@@ -136,7 +136,7 @@ Operit2 ToolPkg 插件。把较早的对话楼层压缩成一份带楼层索引�
 python3 build.py
 ```
 
-用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.3.1.toolpkg`（manifest.json 在 zip 根目录）：
+用 `zipfile` 把以下文件打成 `dist/context-compressor-v0.4.0.toolpkg`（manifest.json 在 zip 根目录）：
 
 - `manifest.json`
 - `main.js`
@@ -159,6 +159,7 @@ node --check shared/retrieval.js
 
 ## 已验证（Operit2 真机）
 
+- v0.4.0：第二轮审核修复：① 脱敏补齐短 Basic 授权值与短赋值（≥1 字符），不误伤 "Basic information"；锚点改存指纹 `anchorFp`（context.json 与修订都不再存原文）；overview/floorNotes 先脱敏再保存、返回、注入历史。② 锚点匹配要求唯一（`anchor-ambiguous` 拒绝）；楼层签名升级为「用户正文指纹 + 条数 + 下一层用户正文指纹」，指纹缺失/数量不足不再当作通过（`floor-sig-missing`）；有偏移时也逐层校验。③ 分页防重复改为按内容特征比对，整页重复标 `complete=false`；不再用单条时间戳判断。④ 同步 MARKET.md 文案（预留选项、过滤范围、自动保存、清理时机）。
 - v0.3.1：测试发现的三处补修：① `stale_reason` / debug.log 不再带锚点原文（只写 `ctx_fp=` / `rev_fp=` 指纹）；② `overview_preview` 改为先脱敏再截断；③ 有锚点记录但数据库里找不到（或根本没有锚点）时，`measureContext` 返回 `anchorKnown=false`，`compress_context`（两步都算）/ `extract_floors`（scope=context）直接拒绝并提示，`compression_status` 返回 `anchor_known` / `anchor_why`、`context_source="unknown"`。
 - v0.3.0：安全与健壮性修复（市场审核反馈）：工具返回值不再回传 `anchor_text`（改返回指纹）；脱敏补 PEM 私钥块 / Basic 授权值 / ghp_ / github_pat_ / AKIA，且先脱敏再截断；`compress_context` 先校验楼层上限再遍历笔记，读取不完整或锚点为空时拒绝写入，并记录每层指纹 `floorSig` 供钩子逐层核对顺序；分页返回缺 messages 数组时标 `complete=false`；`extract_floors` 在读取不完整或没有上下文锚点时拒绝按上下文口径召回；正文去重改为只比较正文片段；`save=true` 去掉目录外回退、失败直接报错；清理失败会写进返回值；undo 的删文件失败会列出来；工具说明注明当前宿主只提供正文。
 - v0.2.7：官方摘要接管上下文后，钩子把对不上的旧修订标为失效（`stale=true` + `staleReason`/`staleAt`），不再反复尝试；`compression_status` 增加 `active_stale` / `active_stale_reason` 与每条修订的 `stale*` 字段。

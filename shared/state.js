@@ -272,7 +272,8 @@ function notesCoverRange(rev) {
 function isStaleReason(reason) {
   const r = String(reason == null ? "" : reason);
   return r.indexOf("anchor-mismatch") === 0 || r.indexOf("limit>=floors") === 0 ||
-    r.indexOf("offset>=through") === 0 || r.indexOf("floor-sig-mismatch") === 0 || r === "no-anchor";
+    r.indexOf("offset>=through") === 0 || r.indexOf("floor-sig-mismatch") === 0 ||
+    r.indexOf("floor-sig-missing") === 0 || r === "no-anchor";
 }
 
 /** 轻量指纹（FNV-1a 32 位）：用来比对楼层是否还是原来那一层，不回传原文 */
@@ -286,11 +287,82 @@ function fp(text) {
   return h.toString(16);
 }
 
-/** 这一层首条用户消息的指纹 */
-function floorFingerprint(floor) {
-  const t = floor && floor.turns && floor.turns[0];
-  const c = t && typeof t.content === "string" ? t.content : "";
-  return fp(c);
+function normText(c) {
+  return String(c == null ? "" : c).replace(/\s+/g, " ").trim();
+}
+
+/** 锚点指纹：首条用户消息前 60 字的指纹（只存指纹，不存原文；与旧版 anchorText 的切片口径一致） */
+function anchorFpOf(text) {
+  return fp(String(text == null ? "" : text).trim().slice(0, 60));
+}
+
+function kindCharTurn(t) {
+  const k = String((t && t.kind) || "").toUpperCase();
+  if (k === "USER") return "U";
+  if (k === "ASSISTANT") return "A";
+  if (k === "TOOL_CALL") return "C";
+  if (k === "TOOL_RESULT") return "R";
+  return k ? k.slice(0, 1) : "?";
+}
+
+function kindCharSender(s) {
+  const x = String(s == null ? "" : s).toLowerCase();
+  if (!x) return "?";
+  if (x.indexOf("user") >= 0 && x.indexOf("assistant") < 0) return "U";
+  if (x === "ai" || x.indexOf("assistant") >= 0) return "A";
+  return "A";
+}
+
+/** 楼层签名（连续消息特征）：本层用户正文 + 本层条数 + 下一层用户正文的指纹；不存原文。
+ * 两侧（钩子 history 的 turn / 工具消息）都只依赖用户正文，保证可比。 */
+function floorSigOf(userText, count, nextUserText) {
+  return fp(normText(userText)) + ":" + count + ":" + fp(normText(nextUserText));
+}
+
+/** 从「用户正文 + 条数」数组算每层签名（下一层取 i+1） */
+function floorSigsFromTexts(rows) {
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    const next = i + 1 < rows.length ? rows[i + 1].text : "";
+    out.push(floorSigOf(rows[i].text, rows[i].count, next));
+  }
+  return out;
+}
+
+/** 钩子侧：从 history 的楼层算签名数组 */
+function floorSigsOfTurns(parsedFloors) {
+  const rows = [];
+  for (let i = 0; i < parsedFloors.length; i++) {
+    const turns = parsedFloors[i].turns || [];
+    const first = turns[0];
+    rows.push({ text: first && typeof first.content === "string" ? first.content : "", count: turns.length });
+  }
+  return floorSigsFromTexts(rows);
+}
+
+/** 工具侧：从数据库消息楼层算签名数组 */
+function floorSigsOfMessages(floors) {
+  const rows = [];
+  for (let i = 0; i < floors.length; i++) {
+    const msgs = floors[i].messages || [];
+    const first = msgs[0];
+    rows.push({ text: first && first.content != null ? String(first.content) : "", count: msgs.length });
+  }
+  return floorSigsFromTexts(rows);
+}
+
+function floorSignatureOfMessages(msgs) {
+  const arr = Array.isArray(msgs) ? msgs : [];
+  const first = arr[0];
+  return floorSigOf(first && first.content != null ? String(first.content) : "", arr.length, "");
+}
+
+/** 修订的锚点指纹（兼容旧修订：从 anchorText 现算） */
+function revAnchorFp(rev) {
+  if (!rev) return "";
+  if (rev.anchorFp) return String(rev.anchorFp);
+  if (rev.anchorText) return anchorFpOf(rev.anchorText);
+  return "";
 }
 
 /** 说明 applyCompression 为什么会放弃替换（给 debug.log 用，不参与逻辑） */
@@ -300,32 +372,54 @@ function diagnoseSkip(history, rev) {
   const parsed = splitFloors(history);
   if (parsed.offset >= rev.throughFloor) return "offset>=through(offset=" + parsed.offset + ")";
   if (parsed.floors.length === 0) return "no-floors";
-  if (!rev.anchorText) return "no-anchor";
-  if (parsed.offset === 0 && rev.anchorText) {
+  const aFp = revAnchorFp(rev);
+  if (!aFp) return "no-anchor";
+  if (parsed.offset === 0) {
     const firstTurn = parsed.floors[0] && parsed.floors[0].turns && parsed.floors[0].turns[0];
     const firstText = firstTurn && typeof firstTurn.content === "string" ? firstTurn.content.trim() : "";
-    if (firstText.indexOf(rev.anchorText) !== 0) {
-      // 只写指纹，不写原文（debug.log / stale_reason 都会回给模型）
-      return "anchor-mismatch ctx_fp=" + fp(firstText) + " rev_fp=" + fp(rev.anchorText);
+    if (anchorFpOf(firstText) !== aFp) {
+      return "anchor-mismatch ctx_fp=" + anchorFpOf(firstText) + " rev_fp=" + aFp;
     }
   }
   const limit = rev.throughFloor - parsed.offset;
   if (limit >= parsed.floors.length) return "limit>=floors(" + limit + ">=" + parsed.floors.length + ")";
-  const sigBad = sigMismatchAt(parsed, rev, limit);
+  const sigBad = sigCheck(parsed, rev, limit);
+  if (sigBad === -2) return "floor-sig-missing";
   if (sigBad >= 0) return "floor-sig-mismatch at floor " + (sigBad + 1);
   return "ok";
 }
 
-/** 逐个比对将要被替换的楼层指纹；返回第一个不符的楼层下标，全部相符返回 -1 */
+/** 逐个比对将要被替换楼层的签名与顺序；返回第一个不符的楼层下标，全部相符返回 -1，指纹缺失返回 -2。 */
 function sigMismatchAt(parsed, rev, limit) {
   const sig = Array.isArray(rev.floorSig) ? rev.floorSig : null;
-  if (!sig || sig.length < rev.throughFloor) return -1; // 旧修订没有指纹，跳过这项
+  if (!sig || sig.length < rev.throughFloor) return -2; // 无法对齐
+  const got = floorSigsOfTurns(parsed.floors);
   for (let i = 0; i < limit; i++) {
-    const expect = sig[parsed.offset + i];
-    const got = floorFingerprint(parsed.floors[i]);
-    if (expect && expect !== got) return i;
+    if (sig[parsed.offset + i] !== got[i]) return i;
   }
   return -1;
+}
+
+/** 兼容旧修订的指纹（v0.3.1 之前只有首条用户消息指纹） */
+function legacySigMismatchAt(parsed, rev, limit) {
+  const sig = Array.isArray(rev.floorSig) ? rev.floorSig : null;
+  if (!sig || sig.length < rev.throughFloor) return -2;
+  for (let i = 0; i < limit; i++) {
+    const expect = sig[parsed.offset + i];
+    const t = parsed.floors[i] && parsed.floors[i].turns && parsed.floors[i].turns[0];
+    const got = fp(normText(t && t.content));
+    if (expect !== got) return i;
+  }
+  return -1;
+}
+
+/** 新签名（带 ":"）走 sigMismatchAt，旧签名（纯 8 位十六进制）走 legacy */
+function sigCheck(parsed, rev, limit) {
+  const sig = Array.isArray(rev.floorSig) ? rev.floorSig : null;
+  if (!sig || !sig.length) return -2;
+  const sample = String(sig[0] == null ? "" : sig[0]);
+  if (sample.indexOf(":") >= 0) return sigMismatchAt(parsed, rev, limit);
+  return legacySigMismatchAt(parsed, rev, limit);
 }
 
 /**
@@ -337,27 +431,28 @@ function applyCompression(history, rev) {
   if (!rev || typeof rev.throughFloor !== "number") return null;
   if (rev.throughFloor < 1) return null;
   if (!notesCoverRange(rev)) return null;
-  if (!rev.anchorText) return null;
+  const aFp = revAnchorFp(rev);
+  if (!aFp) return null;
 
   const parsed = splitFloors(history);
   if (parsed.offset >= rev.throughFloor) return null;
   if (parsed.floors.length === 0) return null;
 
-  // 楼层锚点：只在没有旧摘要（offset=0）时校验——修订记录的第 1 层用户消息，
+  // 楼层锚点：只在没有旧摘要（offset=0）时校验——修订记录的第 1 层用户消息指纹，
   // 必须和当前 history 的第 1 层对得上。对不上说明楼层编号的起点变了
   // （例如宿主新生成了一条官方摘要、或裁剪过历史），放弃替换。
-  if (parsed.offset === 0 && rev.anchorText) {
+  if (parsed.offset === 0) {
     const firstTurn = parsed.floors[0] && parsed.floors[0].turns && parsed.floors[0].turns[0];
     const firstText = firstTurn && typeof firstTurn.content === "string" ? firstTurn.content.trim() : "";
-    if (firstText.indexOf(rev.anchorText) !== 0) return null;
+    if (anchorFpOf(firstText) !== aFp) return null;
   }
 
   // 相对当前 history 要移除的楼层数（按 1 起算的 index 上限）
   const limit = rev.throughFloor - parsed.offset;
   // 最后一层是当前待发送的轮次，必须留一层；达到或超过说明编号对不上，放弃替换
   if (limit >= parsed.floors.length) return null;
-  // 逐层核对将被替换楼层的指纹与顺序，任何一层不符就保留原历史
-  if (sigMismatchAt(parsed, rev, limit) >= 0) return null;
+  // 逐层核对将被替换楼层的签名与顺序；指纹缺失/不符/无法对齐都保留原历史
+  if (sigCheck(parsed, rev, limit) !== -1) return null;
 
   const kept = [];
   let removed = 0;
@@ -479,7 +574,14 @@ module.exports = {
   diagnoseSkip: diagnoseSkip,
   isStaleReason: isStaleReason,
   fp: fp,
-  floorFingerprint: floorFingerprint,
+  normText: normText,
+  anchorFpOf: anchorFpOf,
+  revAnchorFp: revAnchorFp,
+  floorSigOf: floorSigOf,
+  floorSigsFromTexts: floorSigsFromTexts,
+  floorSigsOfTurns: floorSigsOfTurns,
+  floorSigsOfMessages: floorSigsOfMessages,
+  floorSignatureOfMessages: floorSignatureOfMessages,
   resolveChatId: resolveChatId,
   normalizeFloorNotes: normalizeFloorNotes,
   errText: errText
