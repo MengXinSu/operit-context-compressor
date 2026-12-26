@@ -305,7 +305,8 @@ function diagnoseSkip(history, rev) {
     const firstTurn = parsed.floors[0] && parsed.floors[0].turns && parsed.floors[0].turns[0];
     const firstText = firstTurn && typeof firstTurn.content === "string" ? firstTurn.content.trim() : "";
     if (firstText.indexOf(rev.anchorText) !== 0) {
-      return "anchor-mismatch ctx=\"" + firstText.slice(0, 30) + "\" rev=\"" + String(rev.anchorText).slice(0, 30) + "\"";
+      // 只写指纹，不写原文（debug.log / stale_reason 都会回给模型）
+      return "anchor-mismatch ctx_fp=" + fp(firstText) + " rev_fp=" + fp(rev.anchorText);
     }
   }
   const limit = rev.throughFloor - parsed.offset;

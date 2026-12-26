@@ -15,8 +15,8 @@
         {
             "name": "compress_context",
             "description": {
-                "zh": "把第 1 层到 through_floor 层的对话压缩成一份带楼层索引和逐层正文的摘要，下一轮发送前替换掉原文。分两步调用：① 只传 through_floor → 不写入，返回【压缩规范】（官方对话摘要格式 + 逐层正文要求）和这 N 层的楼层清单；② 按规范写好，再带上 overview 和 floor_notes 调一次 → 写入修订，并把这次被压缩的楼层正文自动保存到 retrieval/ 下的 txt（返回 saved_text_path，可用 grep/read 查），同时顺带清理超过 14 天的旧文件。用户没提额外要求时按官方规范压缩。只作用于当前会话。楼层号按宿主上下文口径：最近一条官方摘要（sender=summary）之后的 USER 轮从 1 开始计数。",
-                "en": "Compress floors 1..through_floor into a summary with a floor index and per-floor body text; a hook swaps the originals out before the next send. Two-step call: (1) pass only through_floor -> nothing is written; returns the compression guide (official conversation-summary format + per-floor body rules) and the list of those floors; (2) follow the guide and call again with overview and floor_notes -> writes the revision, auto-saves the compressed floors' text to a txt under retrieval/ (returns saved_text_path for grep/read), and lazily deletes files older than 14 days. Without extra user instructions, compress by the official spec. Only affects the current chat. Floors are numbered from 1 starting after the latest official summary (sender=summary)."
+                "zh": "把第 1 层到 through_floor 层的对话压缩成一份带楼层索引和逐层正文的摘要，下一轮发送前替换掉原文。分两步调用：① 只传 through_floor → 不写入，返回【压缩规范】（官方对话摘要格式 + 逐层正文要求）和这 N 层的楼层清单；② 按规范写好，再带上 overview 和 floor_notes 调一次 → 写入修订，并把这次被压缩的楼层正文自动保存到 retrieval/ 下的 txt（返回 saved_text_path，可用 grep/read 查），同时顺带清理超过 14 天的旧文件。用户没提额外要求时按官方规范压缩。只作用于当前会话。楼层号按宿主上下文口径：最近一条官方摘要（sender=summary）之后的 USER 轮从 1 开始计数。写入前会严格校验：读取不完整、锚点未确认（anchor_known=false）或 through_floor 不小于楼层数时都拒绝写入；并为每一层记录指纹供钩子逐层核对。",
+                "en": "Compress floors 1..through_floor into a summary with a floor index and per-floor body text; a hook swaps the originals out before the next send. Two-step call: (1) pass only through_floor -> nothing is written; returns the compression guide (official conversation-summary format + per-floor body rules) and the list of those floors; (2) follow the guide and call again with overview and floor_notes -> writes the revision, auto-saves the compressed floors' text to a txt under retrieval/ (returns saved_text_path for grep/read), and lazily deletes files older than 14 days. Without extra user instructions, compress by the official spec. Only affects the current chat. Floors are numbered from 1 starting after the latest official summary (sender=summary). Strict checks before writing: refuses when the read is incomplete, when the context anchor is unconfirmed (anchor_known=false), or when through_floor is not less than the floor count; records a fingerprint per floor for the hook to verify."
             },
             "parameters": [
                 {
@@ -123,8 +123,8 @@
         {
             "name": "compression_status",
             "description": {
-                "zh": "查看当前会话的压缩状态：修订列表、生效修订、上下文楼层数（官方摘要之后）、官方摘要时间戳、官方摘要之前的楼层数。",
-                "en": "Show compression status for the chat: revision list, effective revision, context floor count (after the official summary), official summary timestamp, floors before the official summary."
+                "zh": "查看当前会话的压缩状态：修订列表（含 stale 失效标记、anchor_fp 指纹、has_floor_sig）、生效修订、上下文楼层数、官方摘要之前的楼层数、anchor_known / anchor_why（锚点是否确认，确认不了时 context_source=unknown）。",
+                "en": "Show compression status for the chat: revision list (with stale flags, anchor_fp fingerprint, has_floor_sig), effective revision, context floor count, floors before the official summary, and anchor_known / anchor_why (whether the context anchor is confirmed; context_source=unknown when it is not)."
             },
             "parameters": []
         }
@@ -335,19 +335,31 @@ function measureContext(messages, ctxAnchor) {
       if (f > 0) {
         const first = all[f - 1] && all[f - 1].messages && all[f - 1].messages[0];
         const c = first && first.content != null ? String(first.content).trim() : "";
-        return { total: dbFloors - (f - 1), before: f - 1, anchorFloor: f, anchorText: c.slice(0, 60) };
+        return { total: dbFloors - (f - 1), before: f - 1, anchorFloor: f, anchorText: c.slice(0, 60), anchorKnown: true, anchorWhy: "" };
       }
+      // 有锚点记录但在数据库里找不到：不能当作「没有官方摘要」回退到第 1 层
+      const c0 = all[0] && all[0].messages && all[0].messages[0];
+      const t0 = c0 && c0.content != null ? String(c0.content).trim() : "";
+      return { total: dbFloors, before: 0, anchorFloor: 1, anchorText: t0.slice(0, 60), anchorKnown: false, anchorWhy: "anchor-not-found" };
     }
     const first = all[0] && all[0].messages && all[0].messages[0];
     const c = first && first.content != null ? String(first.content).trim() : "";
-    return { total: dbFloors, before: 0, anchorFloor: 1, anchorText: c.slice(0, 60) };
+    return { total: dbFloors, before: 0, anchorFloor: 1, anchorText: c.slice(0, 60), anchorKnown: false, anchorWhy: "no-anchor" };
   }
   const after = messages.slice(idx + 1);
   const floors = groupFloors(after, 0);
   const before = dbFloors - floors.length;
   const first = floors[0] && floors[0].messages && floors[0].messages[0];
   const c = first && first.content != null ? String(first.content).trim() : "";
-  return { total: floors.length, before: before, anchorFloor: before + 1, anchorText: c.slice(0, 60) };
+  return { total: floors.length, before: before, anchorFloor: before + 1, anchorText: c.slice(0, 60), anchorKnown: true, anchorWhy: "" };
+}
+
+/** 上下文起点不确定时给调用方的统一说明 */
+function anchorUnknownText(m) {
+  if (m && m.anchorWhy === "anchor-not-found") {
+    return "钩子记录的上下文锚点在数据库里找不到（历史被裁剪/重排，或官方摘要已接管），无法确认上下文起点";
+  }
+  return "没有上下文锚点记录（钩子还没记录过这个会话的首条用户消息），无法确认上下文起点";
 }
 
 /* ---------- 1. compress_context ---------- */
@@ -378,9 +390,12 @@ async function doCompress(p) {
       readComplete = fetched.complete;
       const m = measureContext(fetched.messages, await contextAnchorFor(chatId));
       totalFloors = m.total;
-      contextSource = m.before > 0 ? "context" : "db";
-      if (fetched.complete && through >= m.total) {
+      contextSource = m.anchorKnown ? (m.before > 0 ? "context" : "db") : "unknown";
+      if (fetched.complete && m.anchorKnown && through >= m.total) {
         return fail("through_floor 必须小于当前上下文的楼层数（共 " + m.total + " 层，最后一层是当前轮，不能压缩）");
+      }
+      if (!m.anchorKnown) {
+        return fail(anchorUnknownText(m) + "；第一步未返回楼层清单，不能写入。可用 scope=all 的 extract_floors 查看数据库全部楼层。");
       }
       const all = groupFloors(fetched.messages, 0);
       const skipped = Math.max(0, m.anchorFloor - 1);
@@ -431,7 +446,10 @@ async function doCompress(p) {
   const measured = measureContext(fetched.messages, await contextAnchorFor(chatId));
   const totalFloors = measured.total;
   const anchorText = measured.anchorText;
-  const contextSource = measured.before > 0 ? "context" : "db";
+  const contextSource = measured.anchorKnown ? (measured.before > 0 ? "context" : "db") : "unknown";
+  if (!measured.anchorKnown) {
+    return fail(anchorUnknownText(measured) + "；已停止写入。可用 scope=all 的 extract_floors 查看数据库全部楼层。");
+  }
   if (!anchorText) {
     return fail("无法确认上下文起点（第 1 层用户消息为空），已停止写入");
   }
@@ -711,6 +729,9 @@ async function doExtract(p) {
     return fail("没有上下文锚点记录，无法确认当前上下文起点（宿主接口不返回官方摘要，判断不了是否有摘要接管）；请用 scope=\"all\" 按数据库全部楼层提取。");
   }
   const measured = measureContext(messages, ctxAnchor);
+  if (scope === "context" && !measured.anchorKnown) {
+    return fail(anchorUnknownText(measured) + "，已停止按上下文口径召回；可用 scope=\"all\" 按数据库全部楼层提取。");
+  }
   const allFloors = groupFloors(messages, 0);
   let floors;
   let skipped = 0;
@@ -850,6 +871,8 @@ async function doStatus(p) {
   let dbTotalFloors = null;
   let anchorFloor = null;
   let anchorFp = "";
+  let anchorKnown = null;
+  let anchorWhy = "";
   let contextSource = "none";
   let readError = null;
   let complete = null;
@@ -864,7 +887,9 @@ async function doStatus(p) {
     dbTotalFloors = groupFloors(fetched.messages, 0).length;
     anchorFloor = m.anchorFloor;
     anchorFp = state.fp(m.anchorText);
-    contextSource = m.before > 0 ? "context" : "db";
+    contextSource = m.anchorKnown ? (m.before > 0 ? "context" : "db") : "unknown";
+    anchorKnown = m.anchorKnown;
+    anchorWhy = m.anchorWhy;
   } catch (e) {
     readError = errText(e);
   }
@@ -876,7 +901,7 @@ async function doStatus(p) {
       rev: r.rev,
       through_floor: r.throughFloor,
       created_at: r.createdAt,
-      overview_preview: redactSecrets(String(r.overview || "").slice(0, 80)),
+      overview_preview: redactSecrets(String(r.overview || "")).slice(0, 80),
       anchor_fp: state.fp(r.anchorText || ""),
       has_floor_sig: Array.isArray(r.floorSig) && r.floorSig.length >= r.throughFloor,
       saved_text_path: r.savedTextPath || "",
@@ -898,6 +923,8 @@ async function doStatus(p) {
     db_total_floors: dbTotalFloors,
     anchor_floor_in_db: anchorFloor,
     anchor_fp: anchorFp,
+    anchor_known: anchorKnown,
+    anchor_why: anchorWhy,
     context_source: contextSource,
     complete: complete,
     read_error: readError,
